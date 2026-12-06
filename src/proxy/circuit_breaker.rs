@@ -221,8 +221,18 @@ impl CircuitBreakerInner {
 
     /// Record that the probe request in Half-Open state succeeded.
     ///
-    /// Transitions Half-Open -> Closed.
-    pub(crate) fn record_probe_success(&mut self, provider_name: &str) {
+    /// Transitions Half-Open -> Closed. No-ops (returns false) unless this
+    /// breaker has a probe in flight: a `ProbeGuard` can outlive its breaker
+    /// — a tokenstats poll may drop the name and re-add it (a fresh Closed
+    /// breaker) while the probe request is still running — and a stale
+    /// probe outcome must not touch the replacement. Deliberately does not
+    /// require `state == HalfOpen`: handlers call `record_failure` before
+    /// resolving the guard, which can move HalfOpen -> Open while the probe
+    /// flag is still set; the legitimate resolution must still apply.
+    pub(crate) fn record_probe_success(&mut self, provider_name: &str) -> bool {
+        if !self.probe_in_flight {
+            return false;
+        }
         self.state = CircuitState::Closed;
         self.failure_count = 0;
         self.probe_in_flight = false;
@@ -233,17 +243,26 @@ impl CircuitBreakerInner {
             trip_count = self.trip_count,
             "circuit CLOSED: probe succeeded",
         );
+        true
     }
 
     /// Record that the probe request in Half-Open state failed.
     ///
-    /// Transitions Half-Open -> Open with a fresh timeout.
+    /// Transitions Half-Open -> Open with a fresh timeout. No-ops
+    /// (returns false) unless this breaker has a probe in flight, so a
+    /// stale `ProbeGuard` resolving after its breaker was replaced
+    /// cannot trip the fresh breaker (see
+    /// [`record_probe_success`](Self::record_probe_success) for the
+    /// state-independence rationale).
     pub(crate) fn record_probe_failure(
         &mut self,
         provider_name: &str,
         error_type: &str,
         message: &str,
-    ) {
+    ) -> bool {
+        if !self.probe_in_flight {
+            return false;
+        }
         self.state = CircuitState::Open;
         self.opened_at = Some(tokio::time::Instant::now());
         self.probe_in_flight = false;
@@ -257,6 +276,7 @@ impl CircuitBreakerInner {
             trip_count = self.trip_count,
             "circuit REOPENED: probe failed",
         );
+        true
     }
 }
 
@@ -316,6 +336,29 @@ impl CircuitBreakerRegistry {
         Self { breakers }
     }
 
+    /// Bring the registry in line with the current provider list: add a
+    /// breaker (starting Closed) for each provider it has not seen, and
+    /// drop breakers for providers that are no longer routable, so the
+    /// map stays bounded and `/health` reflects the current set.
+    ///
+    /// Called after every tokenstats merge replaces the provider list, so
+    /// market providers get circuit breaking too. Previously they were
+    /// unknown to the registry — `acquire_permit` let them through and
+    /// `record_failure` was a silent no-op — so a failing market provider
+    /// never tripped and kept receiving traffic. Existing breakers keep
+    /// their state across syncs; a breaker dropped because its provider
+    /// vanished starts Closed if the provider returns later.
+    pub fn sync_providers(&self, provider_names: &[String]) {
+        let keep: std::collections::HashSet<&str> =
+            provider_names.iter().map(String::as_str).collect();
+        self.breakers.retain(|name, _| keep.contains(name.as_str()));
+        for name in provider_names {
+            self.breakers
+                .entry(name.clone())
+                .or_insert_with(ProviderCircuitBreaker::new);
+        }
+    }
+
     /// Check whether a request to `provider_name` should proceed.
     ///
     /// Returns `Ok(PermitType::Normal)` for closed circuits,
@@ -332,7 +375,14 @@ impl CircuitBreakerRegistry {
         provider_name: &str,
     ) -> Result<PermitType, CircuitOpenError> {
         let Some(entry) = self.breakers.get(provider_name) else {
-            // Unknown provider -- allow (circuit breaker is opt-in)
+            // Unknown provider -- allow (circuit breaker is opt-in).
+            // Debug-level: this is the replace-then-sync gap for a fresh
+            // market provider, and the loudest signal if a future provider
+            // source ever forgets to call sync_providers.
+            tracing::debug!(
+                provider = %provider_name,
+                "circuit breaker: unknown provider, allowing traffic"
+            );
             return Ok(PermitType::Normal);
         };
 
@@ -428,29 +478,37 @@ impl CircuitBreakerRegistry {
     /// Record that the half-open probe succeeded for `provider_name`.
     ///
     /// Transitions the circuit to Closed and broadcasts `ProbeResult::Success`
-    /// to all waiting tasks. The watch channel is NOT reset to Pending here;
-    /// stale values are prevented by `subscribe()` semantics -- new subscribers
-    /// mark the current value as seen and only wake on subsequent sends.
+    /// to all waiting tasks. No-ops without broadcasting when the breaker has
+    /// no probe in flight (a stale `ProbeGuard` resolving against a
+    /// replacement breaker inserted by a later poll). The watch channel is
+    /// NOT reset to Pending here; stale values are prevented by `subscribe()`
+    /// semantics -- new subscribers mark the current value as seen and only
+    /// wake on subsequent sends.
     pub fn record_probe_success(&self, provider_name: &str) {
         if let Some(entry) = self.breakers.get(provider_name) {
             let cb = entry.value();
             let mut inner = cb.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.record_probe_success(provider_name);
-            let _ = cb.probe_watch.send(ProbeResult::Success);
+            if inner.record_probe_success(provider_name) {
+                let _ = cb.probe_watch.send(ProbeResult::Success);
+            }
         }
     }
 
     /// Record that the half-open probe failed for `provider_name`.
     ///
     /// Transitions the circuit to Open and broadcasts `ProbeResult::Failed`
-    /// to all waiting tasks. The watch channel is NOT reset to Pending here;
-    /// stale values are prevented by `subscribe()` semantics.
+    /// to all waiting tasks. No-ops without broadcasting when the breaker has
+    /// no probe in flight (a stale `ProbeGuard` resolving against a
+    /// replacement breaker inserted by a later poll). The watch channel is
+    /// NOT reset to Pending here; stale values are prevented by `subscribe()`
+    /// semantics.
     pub fn record_probe_failure(&self, provider_name: &str, error_type: &str, message: &str) {
         if let Some(entry) = self.breakers.get(provider_name) {
             let cb = entry.value();
             let mut inner = cb.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.record_probe_failure(provider_name, error_type, message);
-            let _ = cb.probe_watch.send(ProbeResult::Failed);
+            if inner.record_probe_failure(provider_name, error_type, message) {
+                let _ = cb.probe_watch.send(ProbeResult::Failed);
+            }
         }
     }
 
@@ -871,6 +929,73 @@ mod tests {
         let result = registry.acquire_permit("unknown-provider").await;
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), PermitType::Normal);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_stale_probe_outcome_cannot_touch_replacement_breaker() {
+        // The race: a probe is in flight when a tokenstats poll drops the
+        // provider (breaker removed) and a later poll brings it back
+        // (fresh Closed breaker). The stale ProbeGuard must not trip the
+        // replacement when it resolves.
+        let registry = CircuitBreakerRegistry::new(&["market-x".to_string()]);
+        trip_registry(&registry, "market-x");
+
+        // Half-open: acquire a probe permit (sets probe_in_flight on the
+        // original breaker instance).
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert_eq!(
+            registry.acquire_permit("market-x").await.unwrap(),
+            PermitType::Probe
+        );
+
+        // While the probe runs, the feed drops the name, then re-adds it.
+        registry.sync_providers(&[]);
+        registry.sync_providers(&["market-x".to_string()]);
+        assert_eq!(registry.state("market-x"), Some(CircuitState::Closed));
+
+        // The stale probe fails: the replacement must stay Closed.
+        registry.record_probe_failure("market-x", "5xx", "HTTP 500");
+        assert_eq!(registry.state("market-x"), Some(CircuitState::Closed));
+
+        // And a stale success must not corrupt it either.
+        registry.record_probe_success("market-x");
+        assert_eq!(registry.state("market-x"), Some(CircuitState::Closed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sync_adds_removes_and_preserves_state() {
+        let registry = CircuitBreakerRegistry::new(&["static".to_string()]);
+        trip_registry(&registry, "static");
+        assert_eq!(registry.state("static"), Some(CircuitState::Open));
+
+        // A tokenstats merge that keeps the static provider and adds two
+        // market providers: existing state preserved, new breakers Closed.
+        registry.sync_providers(&[
+            "static".to_string(),
+            "market-a".to_string(),
+            "market-b".to_string(),
+        ]);
+        assert_eq!(registry.state("static"), Some(CircuitState::Open));
+        assert_eq!(registry.state("market-a"), Some(CircuitState::Closed));
+        assert_eq!(registry.state("market-b"), Some(CircuitState::Closed));
+
+        // Market breakers behave like static ones: failures trip them.
+        trip_registry(&registry, "market-a");
+        assert_eq!(registry.state("market-a"), Some(CircuitState::Open));
+        assert!(registry.acquire_permit("market-a").await.is_err());
+
+        // A later merge without market-b drops its breaker entirely.
+        registry.sync_providers(&["static".to_string(), "market-a".to_string()]);
+        assert_eq!(registry.state("market-b"), None);
+        assert_eq!(registry.state("market-a"), Some(CircuitState::Open));
+
+        // A provider that returns later starts fresh (Closed).
+        registry.sync_providers(&[
+            "static".to_string(),
+            "market-a".to_string(),
+            "market-b".to_string(),
+        ]);
+        assert_eq!(registry.state("market-b"), Some(CircuitState::Closed));
     }
 
     #[tokio::test(start_paused = true)]

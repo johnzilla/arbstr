@@ -18,6 +18,8 @@ use tokio::sync::watch;
 use crate::config::{ApiKey, ModelRates, ProviderConfig, Tier, TokenstatsConfig};
 use crate::router::Router as ProviderRouter;
 
+use super::circuit_breaker::CircuitBreakerRegistry;
+
 /// Why a market source/provider is not available for routing.
 #[derive(Debug, Clone, Serialize)]
 pub struct SkipEntry {
@@ -679,6 +681,7 @@ pub async fn poll_once(
     cfg: &TokenstatsConfig,
     static_providers: &[ProviderConfig],
     router: &ProviderRouter,
+    breakers: &CircuitBreakerRegistry,
     market: &MarketState,
 ) {
     let base = cfg.url.trim_end_matches('/');
@@ -835,7 +838,18 @@ pub async fn poll_once(
         );
     }
 
+    // Market providers must be circuit-broken like static ones: sync the
+    // registry with the merged list (names first — providers is moved below).
+    // Ordering matters: replace_providers runs BEFORE sync_providers, so a
+    // breaker is never dropped while the router still routes to its provider.
+    // The other order would remove an Open breaker while select() still
+    // returns the old list — a departing provider briefly routable with no
+    // breaker at all. This order's gap (a new provider routable before its
+    // breaker exists) is covered by acquire_permit's unknown-provider allow,
+    // and any failure it records lands after sync has inserted the breaker.
+    let breaker_names: Vec<String> = providers.iter().map(|p| p.name.clone()).collect();
     router.replace_providers(providers);
+    breakers.sync_providers(&breaker_names);
     market.set(status);
 
     tracing::info!(
@@ -852,16 +866,25 @@ pub async fn poll_loop(
     cfg: TokenstatsConfig,
     static_providers: Vec<ProviderConfig>,
     router: ProviderRouter,
+    breakers: Arc<CircuitBreakerRegistry>,
     market: MarketState,
     mut cancel: watch::Receiver<bool>,
 ) {
     let interval = Duration::from_secs(cfg.poll_interval_secs.max(5));
-    poll_once(&client, &cfg, &static_providers, &router, &market).await;
+    poll_once(
+        &client,
+        &cfg,
+        &static_providers,
+        &router,
+        &breakers,
+        &market,
+    )
+    .await;
 
     loop {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {
-                poll_once(&client, &cfg, &static_providers, &router, &market).await;
+                poll_once(&client, &cfg, &static_providers, &router, &breakers, &market).await;
             }
             _ = cancel.changed() => {
                 if *cancel.borrow() {
