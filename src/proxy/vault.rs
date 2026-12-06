@@ -12,6 +12,7 @@
 //! When vault is not configured, all methods are no-ops and arbstr runs
 //! in free proxy mode.
 
+use crate::config::ApiKey;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,7 +114,10 @@ impl VaultError {
 pub struct VaultClient {
     client: Client,
     base_url: String,
-    token: String,
+    /// The vault internal token, kept as [`ApiKey`] so it is zeroized on
+    /// drop and never exposed via Debug; only the `X-Internal-Token`
+    /// header sites call `expose_secret()` on it.
+    token: ApiKey,
     pub default_reserve_tokens: u32,
     pub pending_threshold: u32,
     /// Set to true when pending settlements exceed threshold.
@@ -126,7 +130,7 @@ impl VaultClient {
         Self {
             client,
             base_url: config.url.trim_end_matches('/').to_string(),
-            token: config.internal_token.expose_secret().to_string(),
+            token: config.internal_token.clone(),
             default_reserve_tokens: config.default_reserve_tokens,
             pending_threshold: config.pending_threshold,
             backpressure: Arc::new(AtomicBool::new(false)),
@@ -162,7 +166,7 @@ impl VaultClient {
         let response = self
             .client
             .post(&url)
-            .header("X-Internal-Token", &self.token)
+            .header("X-Internal-Token", self.token.expose_secret())
             .timeout(VAULT_TIMEOUT)
             .json(&body)
             .send()
@@ -245,7 +249,7 @@ impl VaultClient {
         let response = self
             .client
             .post(&url)
-            .header("X-Internal-Token", &self.token)
+            .header("X-Internal-Token", self.token.expose_secret())
             .timeout(VAULT_TIMEOUT)
             .json(&serde_json::json!({ "agent_token": agent_token }))
             .send()
@@ -349,7 +353,7 @@ impl VaultClient {
             match self
                 .client
                 .post(url)
-                .header("X-Internal-Token", &self.token)
+                .header("X-Internal-Token", self.token.expose_secret())
                 .timeout(VAULT_TIMEOUT)
                 .json(body)
                 .send()
