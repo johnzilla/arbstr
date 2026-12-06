@@ -26,7 +26,10 @@ pub struct Config {
 /// HTTP server configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
-    /// Address to listen on (e.g., "127.0.0.1:8080")
+    /// Address to listen on (e.g., "127.0.0.1:8080"). A non-loopback
+    /// address requires `auth_token` or `[vault]` — without either, anyone
+    /// who can reach the port could route through your provider API keys,
+    /// so startup fails (see `Config::validate`).
     #[serde(default = "default_listen")]
     pub listen: String,
     /// Global rate limit in requests per second (0 or absent = unlimited)
@@ -546,19 +549,116 @@ impl Config {
         Ok(config)
     }
 
-    /// Validate the configuration.
-    fn validate(&self) -> Result<(), ConfigError> {
+    /// Validate the config in depth: rates, tier thresholds, feed numbers,
+    /// provider-name uniqueness, and that a non-loopback listen is
+    /// authenticated. Called by the file-loading paths and again by
+    /// [`run_server`](crate::proxy::run_server) — callers such as the
+    /// `--listen` flag mutate `server.listen` after loading, and configs
+    /// built through `from_raw_with_lookup` are never validated otherwise.
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.providers.is_empty() {
             tracing::warn!("No providers configured - proxy will reject all requests");
         }
 
+        // Provider names key routing, circuit breakers and stats: a
+        // duplicate silently merges two providers' traffic under one name.
+        let mut seen = std::collections::HashSet::with_capacity(self.providers.len());
         for provider in &self.providers {
+            if !seen.insert(provider.name.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "Duplicate provider name '{}': routing, circuit breakers and stats are \
+                     keyed by name",
+                    provider.name
+                )));
+            }
             if provider.url.is_empty() {
                 return Err(ConfigError::Validation(format!(
                     "Provider '{}' has empty URL",
                     provider.name
                 )));
             }
+            // Rates must be finite and non-negative: a NaN rate makes every
+            // cost computation NaN, which casts to 0 msats (free traffic),
+            // and a negative base fee can drive actual cost below zero.
+            check_rates(
+                "provider",
+                &provider.name,
+                provider.input_rate,
+                provider.output_rate,
+                provider.base_fee,
+            )?;
+            for (model, rates) in &provider.model_rates {
+                check_rates(
+                    "model",
+                    &format!("{}:{}", provider.name, model),
+                    rates.input_rate,
+                    rates.output_rate,
+                    rates.base_fee,
+                )?;
+            }
+        }
+
+        // Complexity thresholds carve the tier bands; low >= high leaves no
+        // middle band and inverts the escalation logic.
+        let routing = &self.routing;
+        if !routing.complexity_threshold_low.is_finite()
+            || !routing.complexity_threshold_high.is_finite()
+            || routing.complexity_threshold_low >= routing.complexity_threshold_high
+        {
+            return Err(ConfigError::Validation(format!(
+                "routing.complexity_threshold_low ({}) must be finite and strictly less than \
+                 routing.complexity_threshold_high ({})",
+                routing.complexity_threshold_low, routing.complexity_threshold_high
+            )));
+        }
+
+        if let Some(ts) = &self.tokenstats {
+            if !ts.min_reliability.is_finite() || !(0.0..=1.0).contains(&ts.min_reliability) {
+                return Err(ConfigError::Validation(format!(
+                    "tokenstats.min_reliability ({}) must be within [0, 1]",
+                    ts.min_reliability
+                )));
+            }
+            if !ts.blend_ratio.is_finite() || ts.blend_ratio < 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "tokenstats.blend_ratio ({}) must be finite and >= 0",
+                    ts.blend_ratio
+                )));
+            }
+            if !ts.max_price_sats_per_1m.is_finite() || ts.max_price_sats_per_1m <= 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "tokenstats.max_price_sats_per_1m ({}) must be finite and > 0 — at 0 or \
+                     below, every market quote is dropped",
+                    ts.max_price_sats_per_1m
+                )));
+            }
+            if ts.stale_after_secs == 0 {
+                return Err(ConfigError::Validation(
+                    "tokenstats.stale_after_secs must be > 0 — at 0, every quote is stale and \
+                     the feed never routes"
+                        .to_string(),
+                ));
+            }
+        }
+
+        // An unauthenticated proxy on a non-loopback interface lets anyone
+        // who can reach the port route through YOUR provider API keys.
+        // Without [vault] and without auth_token there is nothing checking
+        // callers, so refuse to start; bind loopback or set a token. (The
+        // always-open /providers route is a separate, known exposure — a
+        // token does not close it — but the key-routing leak alone is
+        // reason enough to fail closed here.)
+        if self.vault.is_none()
+            && self.server.auth_token.is_none()
+            && !is_loopback_listen(&self.server.listen)
+        {
+            return Err(ConfigError::Validation(format!(
+                "server.listen '{}' is not a loopback address but neither auth_token nor \
+                 [vault] is set: anyone who can reach this port could route through your \
+                 provider API keys. Set auth_token (or configure [vault]), or bind a \
+                 loopback address such as 127.0.0.1",
+                self.server.listen
+            )));
         }
 
         Ok(())
@@ -567,6 +667,51 @@ impl Config {
     /// Get database config with defaults.
     pub fn database(&self) -> DatabaseConfig {
         self.database.clone().unwrap_or_default()
+    }
+}
+
+/// Check one set of rates: all must be finite and non-negative.
+///
+/// `kind`/`name` only shape the error message ("provider 'x'" / "model 'x:m'"").
+fn check_rates(
+    kind: &str,
+    name: &str,
+    input_rate: f64,
+    output_rate: f64,
+    base_fee: f64,
+) -> Result<(), ConfigError> {
+    for (label, value) in [
+        ("input_rate", input_rate),
+        ("output_rate", output_rate),
+        ("base_fee", base_fee),
+    ] {
+        if !value.is_finite() || value < 0.0 {
+            return Err(ConfigError::Validation(format!(
+                "{kind} '{name}' has {label} = {value}: rates and fees must be finite and >= 0 \
+                 (a NaN rate settles every request at 0 msats)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a `host:port` listen address binds a loopback interface only.
+///
+/// The host is parsed as an IP address when it is one: `is_loopback()`
+/// covers all of 127.0.0.0/8 and `::1`, while unspecified/wildcard and
+/// v4-mapped addresses are not loopback and fail closed. Of hostnames,
+/// only `localhost` is trusted — a name like `127.example` can resolve
+/// off-box, so prefix matching would be unsafe. IPv6 hosts are expected
+/// bracketed, as tokio requires for `host:port` strings.
+fn is_loopback_listen(listen: &str) -> bool {
+    let host = listen
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(listen)
+        .trim_matches(['[', ']']);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
     }
 }
 
@@ -891,7 +1036,7 @@ mod tests {
     fn test_parse_full_config() {
         let toml = r#"
             [server]
-            listen = "0.0.0.0:8080"
+            listen = "127.0.0.1:8080"
 
             [database]
             path = "./test.db"
@@ -1662,5 +1807,203 @@ mod tests {
     #[test]
     fn test_tier_escalate_frontier() {
         assert_eq!(Tier::Frontier.escalate(), None);
+    }
+
+    // ── Config::validate tests ──
+
+    /// A config that must pass every validation rule.
+    fn validated_config() -> Config {
+        let raw = make_raw_config("validate-test", Some("literal-key".to_string()));
+        let (config, _) = Config::from_raw_with_lookup(raw, |_| None).unwrap();
+        config.validate().expect("baseline config must be valid");
+        config
+    }
+
+    fn tokenstats_config() -> TokenstatsConfig {
+        TokenstatsConfig {
+            url: "https://tokenstats.ai".to_string(),
+            poll_interval_secs: 60,
+            min_reliability: 0.5,
+            stale_after_secs: 600,
+            blend_ratio: 3.0,
+            source: None,
+            keys: Default::default(),
+            allowed_hosts: vec![],
+            max_price_sats_per_1m: 1_000_000.0,
+            require_verified_identity: false,
+            require_healthy: false,
+        }
+    }
+
+    #[test]
+    fn test_validate_accepts_baseline() {
+        validated_config();
+    }
+
+    #[test]
+    fn test_validate_rejects_duplicate_provider_names() {
+        let mut config = validated_config();
+        config.providers.push(config.providers[0].clone());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("Duplicate provider name"), "{err}");
+    }
+
+    #[test]
+    fn test_validate_rejects_bad_provider_rates() {
+        for (input_rate, output_rate, base_fee) in [
+            (f64::NAN, 0.0, 0.0),
+            (0.0, f64::INFINITY, 0.0),
+            (0.0, 0.0, -1.0),
+            (f64::NEG_INFINITY, 0.0, 0.0),
+        ] {
+            let mut config = validated_config();
+            config.providers[0].input_rate = input_rate;
+            config.providers[0].output_rate = output_rate;
+            config.providers[0].base_fee = base_fee;
+            let err = config.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("must be finite"),
+                "{input_rate}/{output_rate}/{base_fee}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_bad_model_rates() {
+        let mut config = validated_config();
+        config.providers[0]
+            .model_rates
+            .insert("gpt-4o".to_string(), ModelRates::new(f64::NAN, 1.0, 0.0));
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("model") && err.contains("must be finite"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_inverted_complexity_thresholds() {
+        let mut config = validated_config();
+        config.routing.complexity_threshold_low = 0.7;
+        config.routing.complexity_threshold_high = 0.4;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("complexity_threshold_low"));
+
+        let mut config = validated_config();
+        config.routing.complexity_threshold_low = f64::NAN;
+        assert!(config.validate().is_err());
+
+        let mut config = validated_config();
+        config.routing.complexity_threshold_low = 0.5;
+        config.routing.complexity_threshold_high = 0.5;
+        assert!(
+            config.validate().is_err(),
+            "equal thresholds leave no middle band"
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_bad_tokenstats_numbers() {
+        for min_reliability in [1.5, -0.1, f64::NAN] {
+            let mut config = validated_config();
+            let mut ts = tokenstats_config();
+            ts.min_reliability = min_reliability;
+            config.tokenstats = Some(ts);
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("min_reliability"), "{min_reliability}: {err}");
+        }
+
+        for blend_ratio in [-1.0, f64::NAN] {
+            let mut config = validated_config();
+            let mut ts = tokenstats_config();
+            ts.blend_ratio = blend_ratio;
+            config.tokenstats = Some(ts);
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("blend_ratio"), "{blend_ratio}: {err}");
+        }
+
+        for max_price in [0.0, -5.0, f64::NAN] {
+            let mut config = validated_config();
+            let mut ts = tokenstats_config();
+            ts.max_price_sats_per_1m = max_price;
+            config.tokenstats = Some(ts);
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("max_price_sats_per_1m"), "{max_price}: {err}");
+        }
+
+        let mut config = validated_config();
+        let mut ts = tokenstats_config();
+        ts.stale_after_secs = 0;
+        config.tokenstats = Some(ts);
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("stale_after_secs"), "{err}");
+    }
+
+    #[test]
+    fn test_validate_rejects_unauthenticated_non_loopback_listen() {
+        for listen in [
+            "0.0.0.0:8080",
+            ":8080",
+            "[::]:8080",
+            "192.168.1.10:8080",
+            "example.com:8080",
+            // `127.`-prefixed hostnames are NOT loopback: they can resolve
+            // off-box (e.g. 127.example), so only IP parsing counts.
+            "127.example:8080",
+            // v4-mapped loopback and trailing-dot localhost fail closed
+            "[::ffff:127.0.0.1]:8080",
+            "localhost.:8080",
+        ] {
+            let mut config = validated_config();
+            config.server.listen = listen.to_string();
+            let err = config.validate().unwrap_err().to_string();
+            assert!(err.contains("auth_token"), "{listen}: {err}");
+        }
+
+        // operator_token alone does not authenticate chat traffic
+        let mut config = validated_config();
+        config.server.listen = "0.0.0.0:8080".to_string();
+        config.server.operator_token = Some("ops-secret".into());
+        assert!(
+            config.validate().is_err(),
+            "operator_token must not exempt the listen rule"
+        );
+    }
+
+    #[test]
+    fn test_validate_allows_non_loopback_with_auth_or_vault() {
+        // auth_token set: callers authenticate against it
+        let mut config = validated_config();
+        config.server.listen = "0.0.0.0:8080".to_string();
+        config.server.auth_token = Some("secret".into());
+        config.validate().unwrap();
+
+        // [vault] set: callers authenticate against the vault
+        let mut config = validated_config();
+        config.server.listen = "0.0.0.0:8080".to_string();
+        config.vault = Some(VaultConfig {
+            url: "http://vault:3000".to_string(),
+            internal_token: "internal".into(),
+            default_reserve_tokens: 4096,
+            pending_threshold: 100,
+        });
+        config.validate().unwrap();
+
+        // loopback without auth: only the local host can reach it
+        for listen in [
+            "127.0.0.1:8080",
+            "localhost:8080",
+            "[::1]:8080",
+            "127.5.4.3:8080",
+        ] {
+            let mut config = validated_config();
+            config.server.listen = listen.to_string();
+            config
+                .validate()
+                .unwrap_or_else(|e| panic!("{listen} should be loopback: {e}"));
+        }
     }
 }

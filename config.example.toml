@@ -6,6 +6,8 @@
 
 [server]
 # Address to listen on
+# A non-loopback address requires auth_token or [vault]: without either, anyone
+# who can reach the port could route through your provider API keys, so startup fails
 listen = "127.0.0.1:8080"
 # Global rate limit in requests per second (optional, omit or 0 = unlimited)
 # rate_limit_rps = 100

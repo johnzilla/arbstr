@@ -86,7 +86,7 @@ Copy `config.example.toml` to `config.toml` and customize:
 
 ```toml
 [server]
-listen = "127.0.0.1:8080"
+listen = "127.0.0.1:8080"   # non-loopback requires auth_token or [vault] (startup fails without either)
 # rate_limit_rps = 100       # optional global rate limit (requests/sec)
 # client_rate_limit_rps = 10 # optional per-client limit: per bearer token, else per IP (requests/sec, burst of the same size)
 # auth_token = "my-secret"   # optional bearer token for /v1/chat/completions, /v1/models, /v1/cost (ignored when [vault] is set); supports ${VAR} like the other secrets, but an empty value is a config error (unset = unauthenticated endpoints in free mode)
