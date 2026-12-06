@@ -41,11 +41,18 @@ fn ts_config(base: String) -> TokenstatsConfig {
 /// Mount the three endpoints tokenstats polls on a fresh mock server,
 /// serving `quotes` on `/api/quotes`.
 async fn start_feed(quotes: Value) -> MockServer {
+    start_feed_with_status(quotes, "ok").await
+}
+
+/// A feed whose `/health` reports the given status. `"down"` and
+/// `"starting"` make `poll_once` keep the last provider set (early
+/// return) instead of merging.
+async fn start_feed_with_status(quotes: Value, status: &str) -> MockServer {
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/health"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "ok": true, "quotes": 1, "status": "ok"
+            "ok": true, "quotes": 1, "status": status
         })))
         .mount(&mock)
         .await;
@@ -108,6 +115,28 @@ async fn market_providers_get_circuit_breakers() {
     for _ in 0..3 {
         breakers.record_failure("openrouter-OpenRouter", "5xx", "HTTP 500");
     }
+    assert_eq!(
+        breakers.state("openrouter-OpenRouter"),
+        Some(CircuitState::Open)
+    );
+
+    // A later poll of the same board preserves that state: the provider
+    // is still routable and its breaker is still Open (sync must not
+    // reset a breaker for a provider that stayed in the feed).
+    poll_once(&client, &cfg, &[], &router, &breakers, &market).await;
+    assert_eq!(router.providers().len(), 1);
+    assert_eq!(
+        breakers.state("openrouter-OpenRouter"),
+        Some(CircuitState::Open)
+    );
+
+    // A poll from a feed that is `down` keeps the last provider set
+    // (early return): router and breakers stay paired — the provider is
+    // still routable and its breaker is still Open.
+    let down = start_feed_with_status(openrouter_quote(), "down").await;
+    let cfg = ts_config(down.uri());
+    poll_once(&client, &cfg, &[], &router, &breakers, &market).await;
+    assert_eq!(router.providers().len(), 1);
     assert_eq!(
         breakers.state("openrouter-OpenRouter"),
         Some(CircuitState::Open)
