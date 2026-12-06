@@ -14,9 +14,11 @@ use futures::Stream;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
-/// Maximum buffer size (64 KB). If exceeded, the buffer is drained entirely
-/// and a warning is logged. This prevents unbounded memory growth from a
-/// misbehaving provider that sends no newlines.
+/// Maximum size for a single incomplete SSE line (64 KB). A line larger
+/// than this cannot be a valid billing event, so the partial is dropped
+/// (with a warning) and the stream's framing is preserved. Complete lines
+/// are always processed, whatever their size. This prevents unbounded
+/// memory growth from a misbehaving provider that sends no newlines.
 const BUFFER_CAP: usize = 64 * 1024;
 
 /// Handle for reading the [`StreamResult`] after a wrapped stream completes.
@@ -104,42 +106,34 @@ impl SseObserver {
 
     /// Process a chunk of bytes from the SSE stream.
     ///
-    /// Appends bytes to the internal buffer, scans for complete lines
-    /// (terminated by `\n`), handles `\r\n` by trimming `\r` before `\n`.
-    /// Retains trailing incomplete bytes for the next chunk.
-    /// Caps buffer at [`BUFFER_CAP`] -- if exceeded, drains entirely.
+    /// Appends bytes to the internal buffer, extracts every complete line
+    /// (terminated by `\n`, with `\r\n` handled by trimming the `\r`),
+    /// and retains trailing incomplete bytes for the next chunk.
+    /// Complete lines are always processed, whatever the buffer size. If
+    /// the leftover incomplete line exceeds [`BUFFER_CAP`], it is dropped:
+    /// no valid billing event is that large, and dropping only the partial
+    /// keeps the stream's line framing intact so following events parse.
     pub fn process_chunk(&mut self, bytes: &[u8]) {
         self.buffer.extend_from_slice(bytes);
 
-        // Safety valve: cap buffer at 64KB to prevent OOM
-        if self.buffer.len() > BUFFER_CAP {
-            tracing::warn!(
-                buffer_len = self.buffer.len(),
-                "SSE buffer exceeded {}KB cap, draining",
-                BUFFER_CAP / 1024
-            );
-            self.buffer.clear();
-            return;
-        }
+        // Process all complete lines in the buffer first: they are never
+        // discarded, whatever the buffer size. Single pass with an index —
+        // a large chunk can carry many complete lines, and draining the
+        // front of the Vec per line would be quadratic in the chunk size.
+        let mut consumed = 0usize;
+        while let Some(rel) = self.buffer[consumed..].iter().position(|&b| b == b'\n') {
+            let pos = consumed + rel;
 
-        // Process all complete lines in the buffer
-        loop {
-            let newline_pos = self.buffer.iter().position(|&b| b == b'\n');
-            let Some(pos) = newline_pos else {
-                break; // No complete line yet
-            };
-
-            // Handle \r\n by trimming \r before \n
-            let line_end = if pos > 0 && self.buffer[pos - 1] == b'\r' {
+            // Handle \r\n by trimming \r before \n (`pos > consumed` so an
+            // empty line does not read the previous line's last byte)
+            let line_end = if pos > consumed && self.buffer[pos - 1] == b'\r' {
                 pos - 1
             } else {
                 pos
             };
 
-            let line_bytes = self.buffer[..line_end].to_vec();
-
-            // Remove processed bytes including the \n
-            self.buffer.drain(..=pos);
+            let line_bytes = self.buffer[consumed..line_end].to_vec();
+            consumed = pos + 1;
 
             // Process if valid UTF-8
             if let Ok(line) = std::str::from_utf8(&line_bytes) {
@@ -147,6 +141,25 @@ impl SseObserver {
             } else {
                 tracing::warn!("Non-UTF8 SSE line, skipping");
             }
+        }
+        // Remove all processed bytes in one shift
+        if consumed > 0 {
+            self.buffer.drain(..consumed);
+        }
+
+        // Safety valve: cap the buffer at BUFFER_CAP. Only an incomplete
+        // line remains at this point — complete lines were extracted above —
+        // so a buffer over the cap is a single SSE line larger than the cap.
+        // Drop it (a line that size cannot be a valid billing event) and keep
+        // the framing: the dropped line's tail ends at the next `\n` and is
+        // ignored as a non-data line, so every following event still parses.
+        if self.buffer.len() > BUFFER_CAP {
+            tracing::warn!(
+                buffer_len = self.buffer.len(),
+                "SSE buffer exceeded {}KB cap, dropping oversized partial line",
+                BUFFER_CAP / 1024
+            );
+            self.buffer.clear();
         }
     }
 
@@ -705,7 +718,7 @@ mod tests {
         let mut observer = SseObserver::new();
         observer.process_chunk(&huge_chunk);
 
-        // After exceeding 64KB, the buffer should be drained.
+        // After exceeding 64KB, the oversized partial line is dropped.
         // Then we can still process normal data.
         let normal = b"data: {\"id\":\"abc\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: [DONE]\n\n";
         observer.process_chunk(normal);
@@ -932,5 +945,177 @@ mod tests {
             })
         );
         assert_eq!(result.finish_reason, Some("stop".to_string()));
+    }
+
+    #[test]
+    fn test_oversized_partial_keeps_complete_lines_and_framing() {
+        // A complete usage line followed by an oversized partial line
+        // (>64KB, no newline) in the same chunk. The usage line must be
+        // processed (the old code cleared the whole buffer and lost it),
+        // the partial dropped, and the stream's framing must survive so
+        // the tail and [DONE] still parse.
+        let usage_line = r#"data: {"id":"abc","choices":[],"usage":{"prompt_tokens":6,"completion_tokens":10,"total_tokens":16}}"#;
+        let mut chunk = format!("{usage_line}\n");
+        chunk.push_str(&"x".repeat(BUFFER_CAP + 1024)); // partial, no newline
+
+        let mut observer = SseObserver::new();
+        observer.process_chunk(chunk.as_bytes());
+
+        // Usage from the complete line survived the oversized partial after it
+        assert_eq!(
+            observer.usage,
+            Some(StreamUsage {
+                prompt_tokens: 6,
+                completion_tokens: 10,
+            })
+        );
+        // The oversized partial was dropped, not buffered
+        assert!(observer.buffer.is_empty());
+        assert!(!observer.done_received);
+
+        // The dropped line's tail ends at the next newline and is ignored
+        // (not a `data:` line); the following events parse normally.
+        observer.process_chunk(b"tail-of-dropped-line\n");
+        observer.process_chunk(b"data: [DONE]\n");
+        assert!(observer.done_received);
+    }
+
+    #[test]
+    fn test_burst_of_complete_lines_over_cap_is_not_dropped() {
+        // 100 complete lines totaling well over the 64KB cap in ONE chunk.
+        // Every complete line must be processed — the old code drained the
+        // whole buffer and silently lost usage and [DONE].
+        let content = "x".repeat(900);
+        let mut chunk = String::new();
+        for _ in 0..100 {
+            chunk.push_str(&format!(
+                "data: {{\"id\":\"abc\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{content}\"}}}}]}}\n"
+            ));
+        }
+        assert!(chunk.len() > BUFFER_CAP, "chunk must exceed the cap");
+        chunk.push_str("data: {\"id\":\"abc\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n");
+        chunk.push_str("data: [DONE]\n");
+
+        let mut observer = SseObserver::new();
+        observer.process_chunk(chunk.as_bytes());
+        let result = observer.into_result();
+
+        assert!(result.done_received);
+        assert_eq!(
+            result.usage,
+            Some(StreamUsage {
+                prompt_tokens: 10,
+                completion_tokens: 20,
+            })
+        );
+    }
+
+    #[test]
+    fn test_oversized_usage_line_dropped_but_stream_continues() {
+        // A single data line larger than the cap is dropped (it cannot be
+        // billed), but the stream's framing survives: a later, valid usage
+        // line and [DONE] still parse.
+        let oversized = format!(
+            "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":2}}}}{}",
+            "x".repeat(BUFFER_CAP)
+        );
+        let mut observer = SseObserver::new();
+        observer.process_chunk(oversized.as_bytes());
+        assert!(observer.usage.is_none(), "oversized line must be dropped");
+        assert!(observer.buffer.is_empty());
+
+        // The next newline terminates the dropped line's tail; a fresh
+        // usage line after it is extracted normally.
+        observer.process_chunk(b"\n");
+        observer.process_chunk(
+            b"data: {\"id\":\"abc\",\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":9,\"total_tokens\":17}}\n",
+        );
+        observer.process_chunk(b"data: [DONE]\n");
+
+        let result = observer.into_result();
+        assert!(result.done_received);
+        assert_eq!(
+            result.usage,
+            Some(StreamUsage {
+                prompt_tokens: 8,
+                completion_tokens: 9,
+            })
+        );
+    }
+
+    #[test]
+    fn test_oversized_complete_line_is_processed_not_dropped() {
+        // A complete line larger than the cap, WITH its newline in the same
+        // chunk: complete lines are always processed, whatever their size.
+        // (The drop path only applies to incomplete lines.)
+        let content = "x".repeat(BUFFER_CAP + 1024);
+        let chunk = format!(
+            "data: {{\"id\":\"abc\",\"choices\":[],\"usage\":{{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}},\"pad\":\"{content}\"}}\n"
+        );
+        assert!(chunk.len() > BUFFER_CAP);
+
+        let mut observer = SseObserver::new();
+        observer.process_chunk(chunk.as_bytes());
+        assert_eq!(
+            observer.usage,
+            Some(StreamUsage {
+                prompt_tokens: 3,
+                completion_tokens: 4,
+            })
+        );
+        assert!(observer.buffer.is_empty(), "newline consumed the line");
+    }
+
+    #[test]
+    fn test_partial_crossing_cap_across_chunks_then_usage() {
+        // A partial line that crosses the cap split across TWO chunks: the
+        // first (under-cap) piece stays buffered, the second trips the cap
+        // and the partial is dropped. A normal usage line afterwards parses.
+        let piece1 = vec![b'x'; BUFFER_CAP / 2]; // under the cap, no newline
+        let piece2 = vec![b'x'; BUFFER_CAP]; // pushes the partial over the cap
+
+        let mut observer = SseObserver::new();
+        observer.process_chunk(&piece1);
+        assert_eq!(
+            observer.buffer.len(),
+            piece1.len(),
+            "under-cap partial kept"
+        );
+
+        observer.process_chunk(&piece2);
+        assert!(observer.buffer.is_empty(), "over-cap partial dropped");
+
+        observer.process_chunk(
+            b"data: {\"id\":\"abc\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":12,\"total_tokens\":23}}\n",
+        );
+        observer.process_chunk(b"data: [DONE]\n");
+        let result = observer.into_result();
+        assert!(result.done_received);
+        assert_eq!(
+            result.usage,
+            Some(StreamUsage {
+                prompt_tokens: 11,
+                completion_tokens: 12,
+            })
+        );
+    }
+
+    #[test]
+    fn test_over_cap_final_partial_is_not_flushed_back() {
+        // A final partial over the cap with no trailing newline: the cap
+        // drops it during process_chunk, and into_result's flush must not
+        // resurrect it (flush only sees what is still buffered).
+        let mut observer = SseObserver::new();
+        observer.process_chunk(b"data: {\"id\":\"abc\",\"choices\":[],\"usage\":{\"prompt_tokens\":99,\"completion_tokens\":99}}");
+        // Over the cap only after this piece; no newline anywhere
+        observer.process_chunk(&vec![b'x'; BUFFER_CAP]);
+        assert!(observer.buffer.is_empty());
+
+        let result = observer.into_result();
+        assert!(
+            result.usage.is_none(),
+            "oversized partial must not be billed"
+        );
+        assert!(!result.done_received);
     }
 }
