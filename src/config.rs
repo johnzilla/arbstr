@@ -37,7 +37,11 @@ pub struct ServerConfig {
     /// requests. Applies on top of `rate_limit_rps`.
     #[serde(default)]
     pub client_rate_limit_rps: Option<u64>,
-    /// Optional bearer token for proxy endpoint authentication
+    /// Optional bearer token for proxy endpoint authentication.
+    /// Supports `${VAR}` expansion like every other secret; a value that
+    /// is (or expands to) empty is a config error — an unset auth_token
+    /// means unauthenticated endpoints in free mode, so an empty one must
+    /// fail closed at startup.
     pub auth_token: Option<ApiKey>,
     /// Bearer token for the analytics endpoints (/v1/stats, /v1/requests).
     /// Supports `${VAR}`; an empty value counts as unset. In free proxy mode
@@ -802,6 +806,32 @@ impl Config {
             None => None,
         };
 
+        // Expand ${VAR} in auth_token the same way. Unlike operator_token,
+        // a value that expands to empty is an ERROR, not "unset": an unset
+        // auth_token means unauthenticated proxy endpoints in free mode, so
+        // an empty token (literal or expanded) must fail closed at startup
+        // instead of silently opening the proxy. Without expansion here, a
+        // literal "${ARBSTR_AUTH_TOKEN}" would become the actual credential
+        // — guessable from the config or compose file it came from.
+        server.auth_token = match server.auth_token {
+            Some(t) => {
+                let t = expand_env_vars_with(t.expose_secret(), "server.auth_token", &env_lookup)?;
+                if t.trim().is_empty() {
+                    // A validation error, not an env-var error: the value may
+                    // be a literal "" with no variable involved, so naming an
+                    // environment variable here would be wrong.
+                    return Err(ConfigError::Validation(
+                        "server.auth_token is empty — omit the field or set a non-empty token \
+                         (a literal empty string and a ${VAR} that expands to empty are both \
+                         rejected)"
+                            .to_string(),
+                    ));
+                }
+                Some(ApiKey::from(t))
+            }
+            None => None,
+        };
+
         let config = Config {
             server,
             database: raw.database,
@@ -1342,6 +1372,76 @@ mod tests {
             let (config, _) = Config::from_raw_with_lookup(raw, |_| Some(String::new())).unwrap();
             assert!(config.server.operator_token.is_none(), "value {:?}", value);
         }
+    }
+
+    #[test]
+    fn test_auth_token_env_expanded() {
+        let mut raw = make_raw_config_with_vault("http://vault:3000", "literal-token");
+        raw.server.auth_token = Some("${ARBSTR_AUTH_TOKEN}".into());
+        let (config, _) = Config::from_raw_with_lookup(raw, |name| {
+            (name == "ARBSTR_AUTH_TOKEN").then(|| "proxy-secret".to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            config.server.auth_token.as_ref().map(ApiKey::expose_secret),
+            Some("proxy-secret")
+        );
+    }
+
+    #[test]
+    fn test_auth_token_missing_var_errors() {
+        let mut raw = make_raw_config_with_vault("http://vault:3000", "literal-token");
+        raw.server.auth_token = Some("${ARBSTR_AUTH_TOKEN}".into());
+        let err = Config::from_raw_with_lookup(raw, |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ARBSTR_AUTH_TOKEN"),
+            "Error should name the variable: {err}"
+        );
+        assert!(
+            err.contains("auth_token"),
+            "Error should name the field: {err}"
+        );
+    }
+
+    #[test]
+    fn test_auth_token_empty_is_error() {
+        // Unlike operator_token, an empty auth_token must never mean "unset":
+        // unset auth_token is an unauthenticated proxy in free mode.
+        for value in ["", "   ", "${EMPTY}"] {
+            let mut raw = make_raw_config_with_vault("http://vault:3000", "literal-token");
+            raw.server.auth_token = Some(value.into());
+            let err = Config::from_raw_with_lookup(raw, |_| Some(String::new()))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("empty") && err.contains("auth_token"),
+                "value {:?} should error as empty: {}",
+                value,
+                err
+            );
+            // A literal "" involves no environment variable, so the error
+            // must be a validation error, not a missing-variable one.
+            assert!(
+                !err.contains("Environment variable"),
+                "value {:?} must not claim a missing env var: {}",
+                value,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn test_auth_token_literal_unchanged() {
+        let mut raw = make_raw_config_with_vault("http://vault:3000", "literal-token");
+        raw.server.auth_token = Some("proxy-secret-1234".into());
+        let (config, _) =
+            Config::from_raw_with_lookup(raw, |_| panic!("no lookup should happen")).unwrap();
+        assert_eq!(
+            config.server.auth_token.as_ref().map(ApiKey::expose_secret),
+            Some("proxy-secret-1234")
+        );
     }
 
     // ── Masked prefix tests ──
