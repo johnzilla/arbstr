@@ -51,8 +51,23 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  audit:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+      # Run cargo audit directly: it exits 0 on the warning-level
+      # unmaintained/unsound/yanked advisories and non-zero on
+      # vulnerabilities, which is exactly the gate we want. (Not via
+      # rustsec/audit-check: that action reports through the Checks API
+      # instead of the exit code and needs checks:write to not fail.)
+      - run: cargo install --locked cargo-audit
+      - run: cargo audit
+
   build:
-    needs: test
+    needs: [test, audit]
     if: >-
       github.event_name != 'pull_request' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))

@@ -60,7 +60,8 @@ pub async fn query_aggregate(
         sql.push_str(" AND LOWER(provider) = LOWER(?)");
     }
 
-    let mut query = sqlx::query_as::<_, AggregateRow>(&sql)
+    // Audited: `sql` is fixed fragments with `?` binds only — hence AssertSqlSafe.
+    let mut query = sqlx::query_as::<_, AggregateRow>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(since)
         .bind(until);
 
@@ -103,7 +104,10 @@ pub async fn query_grouped_by_model(
 
     sql.push_str(" GROUP BY model");
 
-    let mut query = sqlx::query_as::<_, ModelRow>(&sql).bind(since).bind(until);
+    // Audited: `sql` is fixed fragments with `?` binds only — hence AssertSqlSafe.
+    let mut query = sqlx::query_as::<_, ModelRow>(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(since)
+        .bind(until);
 
     if let Some(p) = provider {
         query = query.bind(p);
@@ -160,7 +164,10 @@ pub async fn query_grouped_by_tier(
 
     sql.push_str(" GROUP BY COALESCE(tier, 'unknown')");
 
-    let mut query = sqlx::query_as::<_, TierRow>(&sql).bind(since).bind(until);
+    // Audited: `sql` is fixed fragments with `?` binds only — hence AssertSqlSafe.
+    let mut query = sqlx::query_as::<_, TierRow>(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(since)
+        .bind(until);
 
     if let Some(m) = model {
         query = query.bind(m);

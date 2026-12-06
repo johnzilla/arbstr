@@ -49,7 +49,11 @@ pub async fn count_logs(
         sql.push_str(" AND streaming = ?");
     }
 
-    let mut query = sqlx::query_scalar::<_, i64>(&sql).bind(since).bind(until);
+    // Audited: `sql` is built only from fixed fragments with `?` placeholders;
+    // every value is bound — hence AssertSqlSafe.
+    let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(since)
+        .bind(until);
 
     if let Some(m) = model {
         query = query.bind(m);
@@ -81,8 +85,8 @@ pub async fn query_logs(
     provider: Option<&str>,
     success: Option<bool>,
     streaming: Option<bool>,
-    sort_column: &str,
-    sort_direction: &str,
+    sort_column: &'static str,
+    sort_direction: &'static str,
     limit: u32,
     offset: u32,
 ) -> Result<Vec<LogRow>, sqlx::Error> {
@@ -109,7 +113,13 @@ pub async fn query_logs(
     sql.push_str(&format!(" ORDER BY {} {}", sort_column, sort_direction));
     sql.push_str(" LIMIT ? OFFSET ?");
 
-    let mut query = sqlx::query_as::<_, LogRow>(&sql).bind(since).bind(until);
+    // Audited: fixed fragments with `?` binds; ORDER BY interpolates only
+    // the sort keys, which the signature requires to be the allowlisted
+    // &'static str values returned by validate_sort_field/order — hence
+    // AssertSqlSafe.
+    let mut query = sqlx::query_as::<_, LogRow>(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(since)
+        .bind(until);
 
     if let Some(m) = model {
         query = query.bind(m);
