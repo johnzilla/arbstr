@@ -1487,14 +1487,17 @@ async fn handle_streaming_response(
                     // If client disconnected, just consume to let SseObserver extract usage
                 }
                 Err(e) => {
-                    if client_connected
-                        && tx
-                            .send(Err(std::io::Error::other(e.to_string())))
-                            .await
-                            .is_err()
-                    {
+                    // The upstream body is dead (idle/total timeout, reset).
+                    // reqwest's timeout bodies re-error on every poll once
+                    // fired and never yield None, so the loop must end
+                    // here: without the break this task spins on a ready
+                    // error stream and the settle/release code below never
+                    // runs, leaving the reservation held forever.
+                    if client_connected {
+                        let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                         client_connected = false;
                     }
+                    break;
                 }
             }
         }
