@@ -1,21 +1,39 @@
-//! Regression tests for the outbound HTTP client's timeout semantics.
+//! Regression tests for the outbound HTTP client's timeout semantics and
+//! the streaming path that depends on them.
 //!
 //! The client used to carry a 120s *total* timeout, which aborted any
 //! streaming response longer than two minutes mid-flight: broken stream,
-//! no `[DONE]`, no usage extracted, generation released. It now has a
-//! connect timeout plus a *read* (idle) timeout: a stream that keeps
-//! sending data runs as long as it needs, and only a stalled stream
-//! errors.
+//! no `[DONE]`, no usage extracted, reservation neither settled nor
+//! released. It now has a connect timeout, a *read* (idle) timeout that
+//! resets on every byte, and a generous total ceiling so a drip-forever
+//! stream still ends.
 //!
-//! These tests drive [`build_http_client`] directly against local SSE
-//! servers, with a small idle timeout so the semantics are observable in
-//! milliseconds instead of minutes.
+//! The first four tests drive [`build_http_client`] directly against
+//! local SSE servers, with small timeouts so the semantics are
+//! observable in milliseconds instead of minutes. The last two drive the
+//! full proxy with a mock vault: a stalled stream must end with the
+//! reservation released (or settled at actual cost when usage arrived
+//! first) — not spin the forwarder task and hold the reservation forever.
 
+mod common;
+
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arbstr::proxy::build_http_client;
 use axum::routing::post;
 use bytes::Bytes;
+use futures::StreamExt;
+use http::Request;
+use tower::ServiceExt;
+
+/// Total timeout generous enough never to fire in the client-semantics
+/// tests below (they all finish in ~1s).
+const LOOSE_TOTAL: Duration = Duration::from_secs(5);
+
+// ============================================================================
+// Client semantics
+// ============================================================================
 
 /// Start an SSE provider at `/v1/chat/completions` that sends each
 /// `(delay, payload)` pair in order, sleeping for `delay` first. The stream
@@ -31,6 +49,35 @@ async fn start_sse_provider(schedule: Vec<(Duration, Bytes)>) -> String {
                     let ((delay, payload), rest) = sched.split_first()?;
                     tokio::time::sleep(*delay).await;
                     Some((Ok::<_, std::io::Error>(payload.clone()), rest.to_vec()))
+                });
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/v1")
+}
+
+/// Start an SSE provider that sends `payload` every `interval`, forever:
+/// a stream that never stalls and never ends.
+async fn start_dripping_provider(interval: Duration, payload: Bytes) -> String {
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let payload = payload.clone();
+            let interval = interval;
+            async move {
+                let stream = futures::stream::unfold(interval, move |interval| {
+                    let payload = payload.clone();
+                    async move {
+                        tokio::time::sleep(interval).await;
+                        Some((Ok::<_, std::io::Error>(payload), interval))
+                    }
                 });
                 axum::response::Response::builder()
                     .header("content-type", "text/event-stream")
@@ -75,7 +122,7 @@ async fn long_stream_survives_beyond_the_idle_timeout() {
     schedule.push((gap, sse("[DONE]")));
 
     let url = start_sse_provider(schedule).await;
-    let client = build_http_client(idle).unwrap();
+    let client = build_http_client(LOOSE_TOTAL, idle).unwrap();
 
     let started = Instant::now();
     let response = client
@@ -119,7 +166,7 @@ async fn silent_provider_errors_at_the_idle_timeout() {
         }
     });
 
-    let client = build_http_client(idle).unwrap();
+    let client = build_http_client(LOOSE_TOTAL, idle).unwrap();
     let started = Instant::now();
     let err = client
         .post(format!("http://{addr}/v1/chat/completions"))
@@ -138,6 +185,7 @@ async fn silent_provider_errors_at_the_idle_timeout() {
         "took far longer than the idle timeout: {elapsed:?}"
     );
 }
+
 /// A stream that stalls mid-flight (connection open, no bytes) must error
 /// once the silence reaches the idle timeout — not hang forever.
 #[tokio::test]
@@ -152,7 +200,7 @@ async fn stalled_stream_errors_at_the_idle_timeout() {
     ];
 
     let url = start_sse_provider(schedule).await;
-    let client = build_http_client(idle).unwrap();
+    let client = build_http_client(LOOSE_TOTAL, idle).unwrap();
 
     let started = Instant::now();
     let response = client
@@ -175,5 +223,249 @@ async fn stalled_stream_errors_at_the_idle_timeout() {
     assert!(
         elapsed < idle + Duration::from_secs(5),
         "took far longer than the idle timeout: {elapsed:?}"
+    );
+}
+
+/// A stream that never stalls — SSE comments every 100ms, faster than the
+/// 500ms idle timeout — must still end at the *total* timeout: a
+/// drip-forever provider cannot hold the connection, the forwarder task
+/// and the reservation indefinitely.
+#[tokio::test]
+async fn drip_stream_is_cut_by_the_total_timeout() {
+    let idle = Duration::from_millis(500);
+    let total = Duration::from_secs(1);
+
+    let url = start_dripping_provider(
+        Duration::from_millis(100),
+        Bytes::from_static(b": ping\n\n"),
+    )
+    .await;
+    let client = build_http_client(total, idle).unwrap();
+
+    let started = Instant::now();
+    let response = client
+        .post(format!("{url}/chat/completions"))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let err = response
+        .bytes()
+        .await
+        .expect_err("drip stream must be cut by the total timeout");
+    assert!(err.is_timeout(), "expected a timeout error, got: {err}");
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= total,
+        "cut before the total timeout elapsed: {elapsed:?}"
+    );
+    assert!(
+        elapsed < total + Duration::from_secs(5),
+        "took far longer than the total timeout: {elapsed:?}"
+    );
+}
+
+// ============================================================================
+// Proxy level: a stalled stream must settle or release, never hang
+// ============================================================================
+
+type CallLog = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+/// Minimal mock vault: logs reserve/settle/release calls.
+async fn start_mock_vault() -> (String, CallLog) {
+    let log: CallLog = Arc::new(Mutex::new(Vec::new()));
+
+    let reserve_log = log.clone();
+    let settle_log = log.clone();
+    let release_log = log.clone();
+
+    let app = axum::Router::new()
+        .route(
+            "/internal/reserve",
+            post(move |body: axum::Json<serde_json::Value>| {
+                let log = reserve_log.clone();
+                async move {
+                    log.lock().unwrap().push(("reserve".into(), body.0));
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({"reservation_id": "res-test-123"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/internal/settle",
+            post(move |body: axum::Json<serde_json::Value>| {
+                let log = settle_log.clone();
+                async move {
+                    log.lock().unwrap().push(("settle".into(), body.0));
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({"settled": true, "refunded_msats": 0})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/internal/release",
+            post(move |body: axum::Json<serde_json::Value>| {
+                let log = release_log.clone();
+                async move {
+                    log.lock().unwrap().push(("release".into(), body.0));
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({"released": true})),
+                    )
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), log)
+}
+
+/// Start an SSE provider that streams `prefix` chunks, then goes silent
+/// with the connection held open: the stream never yields another byte.
+async fn start_stalling_provider(prefix: Vec<Bytes>) -> String {
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let prefix = prefix.clone();
+            async move {
+                let head = futures::stream::iter(prefix.into_iter().map(Ok::<_, std::io::Error>));
+                let stream = head.chain(futures::stream::pending());
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// Poll the vault call log for `op` for up to ~3s, returning its body.
+async fn wait_for_vault_op(log: &CallLog, op: &str) -> Option<serde_json::Value> {
+    for _ in 0..60 {
+        let found = {
+            let calls = log.lock().unwrap();
+            calls
+                .iter()
+                .rev()
+                .find(|(o, _)| o == op)
+                .map(|(_, body)| body.clone())
+        };
+        if let Some(body) = found {
+            return Some(body);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+fn streaming_request() -> http::Request<axum::body::Body> {
+    Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer agent-token-abc")
+        .body(axum::body::Body::from(
+            r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+        ))
+        .unwrap()
+}
+
+/// A stream that stalls before any usage event must release the
+/// reservation — not hold it forever while the forwarder spins on the
+/// erroring body.
+#[tokio::test]
+async fn stalled_stream_releases_the_reservation() {
+    let (vault_url, vault_log) = start_mock_vault().await;
+    // One content chunk, then silence: no usage, no [DONE].
+    let provider_url = start_stalling_provider(vec![sse(
+        "{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}",
+    )])
+    .await;
+
+    // 500ms idle timeout so the stall is observable in milliseconds.
+    let app = common::setup_vault_test_app_with_client(
+        &vault_url,
+        &provider_url,
+        None,
+        None,
+        build_http_client(LOOSE_TOTAL, Duration::from_millis(500)).unwrap(),
+    );
+
+    let response = app.oneshot(streaming_request()).await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+
+    // The client's body errors once the proxy's read-idle timeout fires.
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect_err("stalled stream must error the client body, not hang");
+
+    // The reservation is released, not settled: no usage ever arrived.
+    let release = wait_for_vault_op(&vault_log, "release")
+        .await
+        .expect("reservation must be released after a stalled stream");
+    assert_eq!(release["reservation_id"], "res-test-123");
+    assert_eq!(release["reason"], "stream_incomplete_no_usage");
+    assert!(
+        vault_log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(op, _)| op != "settle"),
+        "no usage was extracted, so nothing should settle"
+    );
+}
+
+/// A stream that stalls *after* a usage event must settle at actual cost —
+/// the tokens were generated and the provider will bill for them.
+#[tokio::test]
+async fn stalled_stream_after_usage_settles_at_actual_cost() {
+    let (vault_url, vault_log) = start_mock_vault().await;
+    // Content, then usage, then silence before [DONE].
+    let provider_url = start_stalling_provider(vec![
+        sse("{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}"),
+        sse("{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}"),
+    ])
+    .await;
+
+    let app = common::setup_vault_test_app_with_client(
+        &vault_url,
+        &provider_url,
+        None,
+        None,
+        build_http_client(LOOSE_TOTAL, Duration::from_millis(500)).unwrap(),
+    );
+
+    let response = app.oneshot(streaming_request()).await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect_err("stalled stream must error the client body, not hang");
+
+    // Usage was already extracted, so the reservation settles at cost.
+    let settle = wait_for_vault_op(&vault_log, "settle")
+        .await
+        .expect("reservation must settle once usage was extracted");
+    assert_eq!(settle["reservation_id"], "res-test-123");
+    // cheap-local rates are 1000/5000 sats per 1M tokens: 10 prompt +
+    // 2 completion tokens = 0.02 sats = 20 msats. Pin the exact value so a
+    // zero-cost settle cannot pass.
+    assert_eq!(settle["actual_msats"], 20, "settle body: {settle}");
+    assert!(
+        vault_log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(op, _)| op != "release"),
+        "usage arrived, so the reservation must not be released"
     );
 }

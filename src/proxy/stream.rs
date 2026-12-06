@@ -44,7 +44,7 @@ pub struct StreamResult {
 }
 
 impl StreamResult {
-    /// An empty result for streams that ended without `[DONE]`.
+    /// A result for streams that yielded nothing extractable.
     pub fn empty() -> Self {
         Self {
             usage: None,
@@ -260,11 +260,17 @@ impl SseObserver {
     /// Consume the observer and produce the final result.
     ///
     /// Flushes any remaining buffer content (handles `[DONE]` without
-    /// trailing newline), then returns `StreamResult::empty()` if
-    /// `[DONE]` was not received.
+    /// trailing newline) and returns the extracted state.
     ///
     /// Takes the `result_handle` (sets it to `None`) so that `Drop`
     /// does not double-write the result.
+    ///
+    /// Extracted usage and finish_reason are reported even when `[DONE]`
+    /// never arrived: the tokens were generated and forwarded, so the
+    /// caller must be able to settle at the reported cost instead of
+    /// releasing the reservation (free tokens for the agent, the
+    /// operator still pays the provider). `done_received` stays false,
+    /// so the stream is still marked incomplete.
     #[allow(dead_code)]
     pub fn into_result(mut self) -> StreamResult {
         // Prevent Drop from also writing to the handle.
@@ -272,29 +278,23 @@ impl SseObserver {
 
         self.flush_buffer();
 
-        if !self.done_received {
-            return StreamResult::empty();
-        }
-
         StreamResult {
             usage: self.usage.clone(),
             finish_reason: self.finish_reason.clone(),
-            done_received: true,
+            done_received: self.done_received,
         }
     }
 
     /// Build the [`StreamResult`] from current state.
     ///
-    /// Returns `StreamResult::empty()` when `[DONE]` was not received.
+    /// Same semantics as [`into_result`](Self::into_result): extracted
+    /// fields survive a missing `[DONE]`; only `done_received` reflects
+    /// it.
     fn build_result(&self) -> StreamResult {
-        if !self.done_received {
-            return StreamResult::empty();
-        }
-
         StreamResult {
             usage: self.usage.clone(),
             finish_reason: self.finish_reason.clone(),
-            done_received: true,
+            done_received: self.done_received,
         }
     }
 }
@@ -541,8 +541,10 @@ mod tests {
     }
 
     #[test]
-    fn test_no_done_returns_empty() {
-        // Stream ends without [DONE] -- should return empty result
+    fn test_no_done_preserves_extracted_fields() {
+        // Stream ends without [DONE]: done_received is false, but the
+        // extracted finish_reason (and usage, see the next test) survives
+        // so the reservation can settle at the reported cost.
         let events = [
             r#"data: {"id":"abc","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}],"usage":null}"#,
         ];
@@ -555,7 +557,33 @@ mod tests {
 
         assert!(!result.done_received);
         assert!(result.usage.is_none());
-        assert!(result.finish_reason.is_none());
+        assert_eq!(result.finish_reason, Some("stop".to_string()));
+    }
+
+    #[test]
+    fn test_usage_without_done_is_preserved() {
+        // The billing case: usage arrives, the stream dies before [DONE].
+        // Discarding the usage here made the proxy release the reservation
+        // — free tokens for the agent while the provider still billed the
+        // operator — so extraction must survive a missing [DONE].
+        let events = [
+            r#"data: {"id":"c1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#,
+        ];
+
+        let chunks = split_sse_at_positions(&events, &[]);
+
+        let mut observer = SseObserver::new();
+        observer.process_chunk(&chunks[0]);
+        let result = observer.into_result();
+
+        assert!(!result.done_received);
+        assert_eq!(
+            result.usage,
+            Some(StreamUsage {
+                prompt_tokens: 10,
+                completion_tokens: 2,
+            })
+        );
     }
 
     #[test]
@@ -757,7 +785,42 @@ mod tests {
             .expect("result should be Some after stream consumed");
         assert!(!result.done_received);
         assert!(result.usage.is_none());
-        assert!(result.finish_reason.is_none());
+        // Extracted fields survive a missing [DONE]: only done_received
+        // reports it, so an incomplete stream can still settle at the
+        // reported cost.
+        assert_eq!(result.finish_reason, Some("stop".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_wrap_sse_stream_usage_without_done() {
+        use futures::StreamExt;
+
+        // The billing case: usage arrives, the stream dies before [DONE].
+        // The result must still carry the usage so the reservation
+        // settles at the reported cost instead of being released —
+        // free tokens for the agent while the operator pays the provider.
+        let raw = b"data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n";
+
+        let stream = mock_sse_stream(vec![raw.as_slice()]);
+        let (wrapped, handle) = wrap_sse_stream(stream);
+
+        let _: Vec<_> = wrapped
+            .map(|item| item.expect("stream item should be Ok"))
+            .collect()
+            .await;
+
+        let guard = handle.lock().unwrap();
+        let result = guard
+            .as_ref()
+            .expect("result should be Some after stream consumed");
+        assert!(!result.done_received);
+        assert_eq!(
+            result.usage,
+            Some(StreamUsage {
+                prompt_tokens: 10,
+                completion_tokens: 2,
+            })
+        );
     }
 
     #[tokio::test]
@@ -820,8 +883,11 @@ mod tests {
         // before it was dropped (only chunk1 was processed).
         let guard = handle.lock().unwrap();
         let result = guard.as_ref().expect("Drop should have written a result");
-        // Only chunk1 was processed, so done_received=false -> empty result
+        // Only chunk1 was processed: no [DONE], but its finish_reason
+        // survives — extracted fields are kept even without [DONE].
         assert!(!result.done_received);
+        assert_eq!(result.finish_reason, Some("stop".to_string()));
+        assert!(result.usage.is_none());
     }
 
     #[tokio::test]

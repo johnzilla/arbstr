@@ -31,31 +31,51 @@ use crate::storage::DbWriter;
 /// How long a provider response may stall between bytes before the read
 /// errors (120 seconds).
 ///
-/// This is an **idle** timeout, not a total-request timeout: a streaming
-/// response that keeps sending data runs as long as it needs to, while a
-/// stream that goes silent mid-flight (or a provider that never sends
-/// response headers) errors after this long. It replaces a 120s *total*
-/// client timeout, which aborted any stream longer than two minutes
-/// mid-flight: the client saw a broken stream with no `[DONE]`, no usage
-/// was extracted, and a finished generation was released — free to the
-/// agent while the provider still billed the operator for the tokens it
-/// had generated.
+/// This is an **idle** timeout, not a total-request timeout: it only
+/// fires when a read stalls, so an active stream is bounded by
+/// [`STREAM_TOTAL_TIMEOUT`] alone, never by how long it has been
+/// running. A stream that goes silent mid-flight (or a provider that
+/// never sends response headers) errors after this long. It replaces a
+/// 120s *total* client timeout, which aborted any stream longer than
+/// two minutes mid-flight: the client saw a broken stream with no
+/// `[DONE]`, no usage was extracted, and the forwarder spun on the
+/// erroring body forever — the reservation left locked while the
+/// provider still billed the operator for the tokens it had generated.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Total lifetime cap for a single request through the shared client
+/// (30 minutes).
+///
+/// The idle timeout alone cannot bound a stream that never stalls — a
+/// provider dripping SSE comments or emitting tokens forever would hold
+/// the forwarder task, the upstream connection and the vault reservation
+/// indefinitely. This ceiling ends those streams eventually; it is far
+/// beyond any legitimate single completion. Requests that set their own
+/// per-request timeout (vault, tokenstats, discovery) override it, and
+/// non-streaming chats are bounded by the 30s retry+fallback deadline
+/// in `handlers::RETRY_TIMEOUT` long before it matters.
+const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Build the HTTP client used for all outbound calls (providers, vault,
 /// tokenstats, discovery).
 ///
-/// No total-request timeout is set, so a streaming response is never cut
-/// off for running too long. Instead, `connect_timeout` bounds connection
-/// setup and `read_timeout` bounds how long any single read may stall
-/// (`idle_timeout`, `STREAM_IDLE_TIMEOUT` in production). Non-streaming
-/// chat requests are separately bounded by the 30s retry+fallback
-/// deadline in `handlers::RETRY_TIMEOUT`; vault, tokenstats and discovery
-/// calls set their own per-request timeouts.
-pub fn build_http_client(idle_timeout: Duration) -> Result<Client, reqwest::Error> {
+/// Two timeouts compose: `total_timeout` caps the whole request from
+/// `send()` through the end of the body (so a drip-forever stream still
+/// ends), and `read_timeout` (`idle_timeout`, `STREAM_IDLE_TIMEOUT` in
+/// production) bounds how long any single read may stall — an *idle*
+/// timeout that resets on every byte, so a legitimate stream is never
+/// cut off for running too long. Calls that set their own per-request
+/// timeout (vault, tokenstats, discovery) replace the client total with
+/// their shorter deadline; the non-streaming retry chain wraps its own
+/// 30s deadline around the whole attempt sequence.
+pub fn build_http_client(
+    total_timeout: Duration,
+    idle_timeout: Duration,
+) -> Result<Client, reqwest::Error> {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(idle_timeout)
+        .timeout(total_timeout)
         .build()
 }
 
@@ -329,7 +349,7 @@ pub async fn run_server(mut config: Config) -> anyhow::Result<()> {
     let listen_addr = config.server.listen.clone();
 
     // Create HTTP client (needed for discovery before router init)
-    let http_client = build_http_client(STREAM_IDLE_TIMEOUT)?;
+    let http_client = build_http_client(STREAM_TOTAL_TIMEOUT, STREAM_IDLE_TIMEOUT)?;
 
     // Discover models for auto_discover providers
     discovery::discover_models(&mut config.providers, &http_client).await;

@@ -195,6 +195,25 @@ pub fn setup_vault_test_app_with_tokens(
     auth_token: Option<&str>,
     operator_token: Option<&str>,
 ) -> axum::Router {
+    setup_vault_test_app_with_client(
+        vault_url,
+        provider_url,
+        auth_token,
+        operator_token,
+        reqwest::Client::new(),
+    )
+}
+
+/// Build a test app with vault billing enabled and a custom shared HTTP
+/// client — e.g. `build_http_client` with short timeouts for the
+/// stream-stall regression tests.
+pub fn setup_vault_test_app_with_client(
+    vault_url: &str,
+    provider_url: &str,
+    auth_token: Option<&str>,
+    operator_token: Option<&str>,
+    http_client: reqwest::Client,
+) -> axum::Router {
     let config = Config {
         server: ServerConfig {
             listen: "127.0.0.1:0".to_string(),
@@ -260,7 +279,7 @@ pub fn setup_vault_test_app_with_tokens(
 
     let state = AppState {
         router: Arc::new(provider_router),
-        http_client: reqwest::Client::new(),
+        http_client,
         config: Arc::new(config),
         db: None,
         read_db: None,
