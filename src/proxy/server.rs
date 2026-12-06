@@ -411,6 +411,7 @@ pub async fn run_server(mut config: Config) -> anyhow::Result<()> {
             ts_cfg,
             static_providers,
             router_clone,
+            state.circuit_breakers.clone(),
             market_clone,
             cancel_rx,
         ));

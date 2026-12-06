@@ -316,6 +316,29 @@ impl CircuitBreakerRegistry {
         Self { breakers }
     }
 
+    /// Bring the registry in line with the current provider list: add a
+    /// breaker (starting Closed) for each provider it has not seen, and
+    /// drop breakers for providers that are no longer routable, so the
+    /// map stays bounded and `/health` reflects the current set.
+    ///
+    /// Called after every tokenstats merge replaces the provider list, so
+    /// market providers get circuit breaking too. Previously they were
+    /// unknown to the registry — `acquire_permit` let them through and
+    /// `record_failure` was a silent no-op — so a failing market provider
+    /// never tripped and kept receiving traffic. Existing breakers keep
+    /// their state across syncs; a breaker dropped because its provider
+    /// vanished starts Closed if the provider returns later.
+    pub fn sync_providers(&self, provider_names: &[String]) {
+        let keep: std::collections::HashSet<&str> =
+            provider_names.iter().map(String::as_str).collect();
+        self.breakers.retain(|name, _| keep.contains(name.as_str()));
+        for name in provider_names {
+            self.breakers
+                .entry(name.clone())
+                .or_insert_with(ProviderCircuitBreaker::new);
+        }
+    }
+
     /// Check whether a request to `provider_name` should proceed.
     ///
     /// Returns `Ok(PermitType::Normal)` for closed circuits,
@@ -871,6 +894,42 @@ mod tests {
         let result = registry.acquire_permit("unknown-provider").await;
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), PermitType::Normal);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_sync_adds_removes_and_preserves_state() {
+        let registry = CircuitBreakerRegistry::new(&["static".to_string()]);
+        trip_registry(&registry, "static");
+        assert_eq!(registry.state("static"), Some(CircuitState::Open));
+
+        // A tokenstats merge that keeps the static provider and adds two
+        // market providers: existing state preserved, new breakers Closed.
+        registry.sync_providers(&[
+            "static".to_string(),
+            "market-a".to_string(),
+            "market-b".to_string(),
+        ]);
+        assert_eq!(registry.state("static"), Some(CircuitState::Open));
+        assert_eq!(registry.state("market-a"), Some(CircuitState::Closed));
+        assert_eq!(registry.state("market-b"), Some(CircuitState::Closed));
+
+        // Market breakers behave like static ones: failures trip them.
+        trip_registry(&registry, "market-a");
+        assert_eq!(registry.state("market-a"), Some(CircuitState::Open));
+        assert!(registry.acquire_permit("market-a").await.is_err());
+
+        // A later merge without market-b drops its breaker entirely.
+        registry.sync_providers(&["static".to_string(), "market-a".to_string()]);
+        assert_eq!(registry.state("market-b"), None);
+        assert_eq!(registry.state("market-a"), Some(CircuitState::Open));
+
+        // A provider that returns later starts fresh (Closed).
+        registry.sync_providers(&[
+            "static".to_string(),
+            "market-a".to_string(),
+            "market-b".to_string(),
+        ]);
+        assert_eq!(registry.state("market-b"), Some(CircuitState::Closed));
     }
 
     #[tokio::test(start_paused = true)]
