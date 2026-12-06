@@ -28,6 +28,37 @@ use crate::config::{ApiKey, Config};
 use crate::router::Router as ProviderRouter;
 use crate::storage::DbWriter;
 
+/// How long a provider response may stall between bytes before the read
+/// errors (120 seconds).
+///
+/// This is an **idle** timeout, not a total-request timeout: a streaming
+/// response that keeps sending data runs as long as it needs to, while a
+/// stream that goes silent mid-flight (or a provider that never sends
+/// response headers) errors after this long. It replaces a 120s *total*
+/// client timeout, which aborted any stream longer than two minutes
+/// mid-flight: the client saw a broken stream with no `[DONE]`, no usage
+/// was extracted, and a finished generation was released — free to the
+/// agent while the provider still billed the operator for the tokens it
+/// had generated.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Build the HTTP client used for all outbound calls (providers, vault,
+/// tokenstats, discovery).
+///
+/// No total-request timeout is set, so a streaming response is never cut
+/// off for running too long. Instead, `connect_timeout` bounds connection
+/// setup and `read_timeout` bounds how long any single read may stall
+/// (`idle_timeout`, `STREAM_IDLE_TIMEOUT` in production). Non-streaming
+/// chat requests are separately bounded by the 30s retry+fallback
+/// deadline in `handlers::RETRY_TIMEOUT`; vault, tokenstats and discovery
+/// calls set their own per-request timeouts.
+pub fn build_http_client(idle_timeout: Duration) -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(idle_timeout)
+        .build()
+}
+
 /// Per-request correlation ID stored in request extensions.
 #[derive(Clone, Debug)]
 pub struct RequestId(pub Uuid);
@@ -297,11 +328,8 @@ pub fn create_router(state: AppState) -> Router {
 pub async fn run_server(mut config: Config) -> anyhow::Result<()> {
     let listen_addr = config.server.listen.clone();
 
-    // Create HTTP client with reasonable defaults (needed for discovery before router init)
-    let http_client = Client::builder()
-        .timeout(Duration::from_secs(120))
-        .connect_timeout(Duration::from_secs(10))
-        .build()?;
+    // Create HTTP client (needed for discovery before router init)
+    let http_client = build_http_client(STREAM_IDLE_TIMEOUT)?;
 
     // Discover models for auto_discover providers
     discovery::discover_models(&mut config.providers, &http_client).await;

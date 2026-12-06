@@ -16,7 +16,7 @@ pub mod types;
 pub(crate) mod validation;
 pub mod vault;
 
-pub use server::{create_router, run_server, AppState, RequestId};
+pub use server::{build_http_client, create_router, run_server, AppState, RequestId};
 pub mod circuit_breaker;
 pub use circuit_breaker::{
     CircuitBreakerRegistry, CircuitOpenError, CircuitSnapshot, CircuitState, PermitType, ProbeGuard,
