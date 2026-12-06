@@ -346,6 +346,13 @@ pub fn create_router(state: AppState) -> Router {
 
 /// Run the HTTP server.
 pub async fn run_server(mut config: Config) -> anyhow::Result<()> {
+    // Re-validate after every caller has finished mutating the config: the
+    // `--listen` flag replaces `server.listen` after `from_file_with_env`
+    // already validated, and `--mock` builds a config that was never
+    // validated at all. This is what stops `serve --listen 0.0.0.0:8080`
+    // from starting an unauthenticated proxy on all interfaces.
+    config.validate()?;
+
     let listen_addr = config.server.listen.clone();
 
     // Create HTTP client (needed for discovery before router init)
@@ -522,7 +529,8 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::tokens_match;
+    use super::{run_server, tokens_match};
+    use crate::config::{Config, LoggingConfig, PoliciesConfig, RoutingConfig, ServerConfig};
 
     #[test]
     fn tokens_match_requires_exact_token() {
@@ -534,5 +542,30 @@ mod tests {
         // A repeat of the expected token must not match by wrapping around.
         assert!(!tokens_match("abcabc", "abc"));
         assert!(!tokens_match("", ""));
+    }
+
+    #[tokio::test]
+    async fn run_server_rejects_open_listen_without_auth() {
+        // The --listen flag replaces server.listen AFTER from_file_with_env
+        // validated, so run_server itself must re-validate: an open listen
+        // with no auth_token and no [vault] must fail before the bind.
+        let config = Config {
+            server: ServerConfig {
+                listen: "0.0.0.0:18080".to_string(),
+                rate_limit_rps: None,
+                client_rate_limit_rps: None,
+                auth_token: None,
+                operator_token: None,
+            },
+            database: None,
+            vault: None,
+            tokenstats: None,
+            providers: vec![],
+            policies: PoliciesConfig::default(),
+            logging: LoggingConfig::default(),
+            routing: RoutingConfig::default(),
+        };
+        let err = run_server(config).await.unwrap_err();
+        assert!(err.to_string().contains("auth_token"), "{err}");
     }
 }
