@@ -39,9 +39,9 @@ pub struct ServerConfig {
     pub client_rate_limit_rps: Option<u64>,
     /// Optional bearer token for proxy endpoint authentication.
     /// Supports `${VAR}` expansion like every other secret; a value that
-    /// expands (or is written) empty is a config error — an unset
-    /// auth_token means unauthenticated endpoints in free mode, so an
-    /// empty one must fail closed at startup.
+    /// is (or expands to) empty is a config error — an unset auth_token
+    /// means unauthenticated endpoints in free mode, so an empty one must
+    /// fail closed at startup.
     pub auth_token: Option<ApiKey>,
     /// Bearer token for the analytics endpoints (/v1/stats, /v1/requests).
     /// Supports `${VAR}`; an empty value counts as unset. In free proxy mode
@@ -817,14 +817,15 @@ impl Config {
             Some(t) => {
                 let t = expand_env_vars_with(t.expose_secret(), "server.auth_token", &env_lookup)?;
                 if t.trim().is_empty() {
-                    return Err(ConfigError::EnvVar {
-                        var: "server.auth_token".to_string(),
-                        provider: "server.auth_token".to_string(),
-                        message: "expanded to an empty value; an empty auth_token would leave \
-                                  the proxy endpoints unauthenticated — unset the variable \
-                                  or provide a real token"
+                    // A validation error, not an env-var error: the value may
+                    // be a literal "" with no variable involved, so naming an
+                    // environment variable here would be wrong.
+                    return Err(ConfigError::Validation(
+                        "server.auth_token is empty — omit the field or set a non-empty token \
+                         (a literal empty string and a ${VAR} that expands to empty are both \
+                         rejected)"
                             .to_string(),
-                    });
+                    ));
                 }
                 Some(ApiKey::from(t))
             }
@@ -1415,8 +1416,16 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                err.contains("empty"),
+                err.contains("empty") && err.contains("auth_token"),
                 "value {:?} should error as empty: {}",
+                value,
+                err
+            );
+            // A literal "" involves no environment variable, so the error
+            // must be a validation error, not a missing-variable one.
+            assert!(
+                !err.contains("Environment variable"),
+                "value {:?} must not claim a missing env var: {}",
                 value,
                 err
             );

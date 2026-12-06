@@ -89,7 +89,7 @@ Copy `config.example.toml` to `config.toml` and customize:
 listen = "127.0.0.1:8080"
 # rate_limit_rps = 100       # optional global rate limit (requests/sec)
 # client_rate_limit_rps = 10 # optional per-client limit: per bearer token, else per IP (requests/sec, burst of the same size)
-# auth_token = "my-secret"   # optional bearer token for /v1/chat/completions, /v1/models, /v1/cost (ignored when [vault] is set)
+# auth_token = "my-secret"   # optional bearer token for /v1/chat/completions, /v1/models, /v1/cost (ignored when [vault] is set); supports ${VAR} like the other secrets, but an empty value is a config error (unset = unauthenticated endpoints in free mode)
 # operator_token = "${ARBSTR_OPERATOR_TOKEN}"  # bearer token for /v1/stats and /v1/requests (required with [vault])
 
 # Vault treasury integration (optional)
