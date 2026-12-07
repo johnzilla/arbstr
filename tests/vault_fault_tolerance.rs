@@ -281,18 +281,42 @@ async fn test_reconcile_evicts_after_max_attempts() {
         .await
         .unwrap();
 
+    let (original_created_at,): (String,) =
+        sqlx::query_as("SELECT created_at FROM pending_settlements WHERE reservation_id = ?")
+            .bind("res-stale-001")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
     let (replayed, failed, evicted) = reconcile_once(&vault, &pool).await;
 
     assert_eq!(replayed, 0, "none should be replayed");
     assert_eq!(failed, 0, "none should fail");
-    assert_eq!(evicted, 1, "1 should be evicted");
+    assert_eq!(evicted, 1, "1 should be dead-lettered");
     assert_eq!(
         count_pending(&pool).await.unwrap(),
         0,
-        "evicted row should be deleted"
+        "dead-lettered row should be removed from pending"
     );
 
-    // Verify NO HTTP calls were made to vault (eviction skips replay)
+    // The record survives in the dead-letter table for audit / manual replay
+    let (amount, attempts, created_at, evicted_at): (Option<i64>, i64, String, String) =
+        sqlx::query_as(
+            "SELECT amount_msats, attempts, created_at, evicted_at FROM evicted_settlements WHERE reservation_id = ?",
+        )
+        .bind("res-stale-001")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(amount, Some(5000), "dead-lettered amount must survive");
+    assert_eq!(attempts, 10, "dead-lettered attempts must survive");
+    assert_eq!(
+        created_at, original_created_at,
+        "the original created_at must be preserved, not re-stamped"
+    );
+    assert!(!evicted_at.is_empty(), "evicted_at must be written");
+
+    // Verify NO HTTP calls were made to vault (dead-lettering skips replay)
     let calls = vault_log.lock().unwrap();
     let settle_count = calls.iter().filter(|(op, _, _)| op == "settle").count();
     let release_count = calls.iter().filter(|(op, _, _)| op == "release").count();
@@ -301,6 +325,56 @@ async fn test_reconcile_evicts_after_max_attempts() {
 }
 
 // ============================================================================
+// Test 3b: A re-queued reservation id that was already dead-lettered once
+// must never be silently lost when the second dead-letter insert conflicts
+// on the evicted table's UNIQUE constraint.
+
+#[tokio::test]
+async fn test_reconcile_keeps_pending_when_dead_letter_insert_conflicts() {
+    let pool = common::setup_test_db().await;
+    let (vault_url, vault_log) = start_mock_vault_for_reconciliation(200, 200).await;
+    let vault = create_test_vault_client(&vault_url);
+
+    // A previously dead-lettered row for this reservation already exists
+    // (e.g. someone manually re-queued it into pending for another try)
+    sqlx::query(
+        "INSERT INTO evicted_settlements
+         (type, reservation_id, amount_msats, metadata, created_at, attempts, evicted_at)
+         VALUES ('settle', 'res-requeue-001', 1, '{}', '2026-01-01T00:00:00+00:00', 10, '2026-01-01T00:00:00+00:00')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let settlement = PendingSettlement {
+        settlement_type: "settle".to_string(),
+        reservation_id: "res-requeue-001".to_string(),
+        amount_msats: Some(1),
+        metadata: "{}".to_string(),
+    };
+    insert_pending_settlement(&pool, &settlement).await.unwrap();
+    sqlx::query("UPDATE pending_settlements SET attempts = 10 WHERE reservation_id = ?")
+        .bind("res-requeue-001")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (replayed, failed, evicted) = reconcile_once(&vault, &pool).await;
+
+    assert_eq!(replayed, 0, "nothing replayed");
+    assert_eq!(failed, 0, "nothing failed");
+    assert_eq!(evicted, 0, "the conflicting move must not count as evicted");
+    assert_eq!(
+        count_pending(&pool).await.unwrap(),
+        1,
+        "the pending row must remain — the transaction rolled back, never lost"
+    );
+
+    // And no vault call was made either way
+    let calls = vault_log.lock().unwrap();
+    assert!(calls.is_empty(), "no replay attempted");
+}
+
 // Test 4: Mixed eviction and replay
 // ============================================================================
 
@@ -347,12 +421,21 @@ async fn test_reconcile_mixed_eviction_and_replay() {
 
     assert_eq!(replayed, 1, "1 should be replayed (attempts=9)");
     assert_eq!(failed, 0, "none should fail");
-    assert_eq!(evicted, 1, "1 should be evicted (attempts=10)");
+    assert_eq!(evicted, 1, "1 should be dead-lettered (attempts=10)");
     assert_eq!(
         count_pending(&pool).await.unwrap(),
         0,
         "both should be removed"
     );
+
+    // The release-type settlement survives in the dead-letter table
+    let (typ,): (String,) =
+        sqlx::query_as("SELECT type FROM evicted_settlements WHERE reservation_id = ?")
+            .bind("res-evict-001")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(typ, "release", "dead-lettered release must survive");
 
     // Verify only one settle call (for the replayed one), no release call
     let calls = vault_log.lock().unwrap();
