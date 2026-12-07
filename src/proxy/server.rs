@@ -1,5 +1,6 @@
 //! HTTP server setup and configuration.
 
+use axum::extract::DefaultBodyLimit;
 use axum::{
     error_handling::HandleErrorLayer,
     extract::State,
@@ -55,6 +56,20 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// non-streaming chats are bounded by the 30s retry+fallback deadline
 /// in `handlers::RETRY_TIMEOUT` long before it matters.
 const STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Maximum accepted request body (32MB).
+///
+/// Axum's default is 2MB, which rejects normal LLM traffic: a
+/// ~500K-character prompt (~125-170K tokens) already exceeds it, and
+/// modern model contexts run to 200K-1M+ tokens. 32MB covers a 1M-token
+/// text context with JSON overhead to spare. This raises the memory
+/// ceiling with it — chat requests are fully buffered, so concurrent
+/// large bodies sit in memory (off-loopback listens require auth, which
+/// bounds who can send them). Multimodal bodies can still exceed it:
+/// base64 image parts are large while the token estimate counts each
+/// image at a fixed [`crate::proxy::types::IMAGE_PART_TOKENS`] (1,600), so image-heavy
+/// requests can 413; raise the constant if that matters.
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Build the HTTP client used for all outbound calls (providers, vault,
 /// tokenstats, discovery).
@@ -286,6 +301,13 @@ pub fn create_router(state: AppState) -> Router {
         .route("/providers", get(handlers::list_providers))
         // State and middleware
         .with_state(state);
+
+    // Axum's default body limit is 2MB — too small for LLM traffic: a
+    // ~500K-character prompt (~125-170K tokens, normal for modern model
+    // contexts) would be rejected with a confusing 413. 32MB covers a
+    // 1M-token context with JSON overhead to spare; chat requests are
+    // fully buffered and validated anyway, so this only lifts the ceiling.
+    app = app.layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
 
     // Apply rate limiting if configured (buffer + rate limit for Clone compatibility)
     if let Some(rps) = rate_limit_rps {
