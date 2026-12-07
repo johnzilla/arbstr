@@ -20,7 +20,8 @@ listen = "127.0.0.1:8080"
 # Optional bearer token for proxy endpoint authentication
 # When set, /v1/chat/completions, /v1/models and /v1/cost require Authorization: Bearer <token>
 # Ignored when [vault] is configured: clients send their vault agent token instead
-# /health and /providers are never authenticated
+# /health is never authenticated; /providers requires operator_token (or
+# auth_token in free mode) since it exposes upstream URLs and rates
 # Supports ${VAR} like the other secrets; a value that is (or expands to) empty is a
 # config error — unset auth_token means unauthenticated endpoints in free mode
 # auth_token = "my-secret-token"

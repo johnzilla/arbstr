@@ -4,7 +4,8 @@
 //!   fallback and no token means open; in vault mode no operator_token means refused
 //! - /v1/models, /v1/cost: auth_token in free proxy mode; in vault mode a
 //!   vault-verified agent token (POST /internal/agents/verify, nothing reserved)
-//! - /health and /providers stay open
+//! - /health stays open (liveness only); /providers is operator-gated like the
+//!   analytics routes
 
 mod common;
 
@@ -263,7 +264,7 @@ async fn vault_mode_verify_failures_map_to_vault_status() {
 }
 
 #[tokio::test]
-async fn health_and_providers_stay_open() {
+async fn health_stays_open_and_providers_requires_operator_token() {
     let (vault_url, _) = start_mock_vault(None).await;
     let app = common::setup_vault_test_app_with_tokens(
         &vault_url,
@@ -271,14 +272,16 @@ async fn health_and_providers_stay_open() {
         None,
         Some(OPS_TOKEN),
     );
-    for path in ["/health", "/providers"] {
-        assert_ne!(
-            status(&app, get(path, None)).await.0,
-            StatusCode::UNAUTHORIZED,
-            "{}",
-            path
-        );
-    }
+
+    // Liveness stays open
+    let (s, _) = status(&app, get("/health", None)).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // /providers exposes upstream URLs and rates: operator-gated now
+    let (s, body) = status(&app, get("/providers", None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{}", body);
+    let (s, _) = status(&app, get("/providers", Some(OPS_TOKEN))).await;
+    assert_eq!(s, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -291,4 +294,30 @@ async fn providers_shows_whether_a_key_is_set_but_none_of_it() {
     let text = body.to_string();
     assert!(text.contains("\"has_api_key\":true"), "{text}");
     assert!(!text.contains("sk-liv"), "no part of the key: {text}");
+}
+
+#[tokio::test]
+async fn free_mode_with_auth_token_gates_providers() {
+    // Free mode with auth_token set is the path that newly closes
+    // /providers: it used to be readable without any token.
+    let app =
+        common::setup_free_proxy_test_app_with_tokens("http://127.0.0.1:1", Some(AUTH_TOKEN), None);
+
+    let (s, body) = status(&app, get("/providers", None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{}", body);
+
+    let (s, _) = status(&app, get("/providers", Some(AUTH_TOKEN))).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn vault_mode_without_operator_token_refuses_providers() {
+    // Vault mode with no operator_token: /providers refuses like the
+    // analytics routes, telling the operator how to enable it.
+    let (vault_url, _) = start_mock_vault(None).await;
+    let app = common::setup_vault_test_app(&vault_url, "http://127.0.0.1:1");
+
+    let (s, body) = status(&app, get("/providers", None)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{}", body);
+    assert_eq!(body["error"]["code"], "operator_token_not_configured");
 }

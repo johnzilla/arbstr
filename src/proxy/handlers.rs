@@ -1915,7 +1915,7 @@ pub async fn list_providers(State(state): State<AppState>) -> impl IntoResponse 
                 "source": p.source,
                 "provider_id": p.provider_id,
                 "routable": true,
-                // Public endpoint: whether a key is set, never any of the key
+                // The response says whether a key is set, never any of the key
                 "has_api_key": p.api_key.is_some(),
             })
         })
