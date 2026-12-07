@@ -236,9 +236,32 @@ async fn vault_mode_models_and_cost_require_a_verified_agent_token() {
     let calls = calls.lock().unwrap();
     assert_eq!(
         *calls,
-        vec!["vtk_nope", AGENT_TOKEN, AGENT_TOKEN],
-        "verified, never reserved"
+        vec!["vtk_nope", AGENT_TOKEN],
+        "verified, never reserved; the second AGENT_TOKEN request hit the cache"
     );
+}
+
+#[tokio::test]
+async fn vault_mode_repeated_verifies_hit_the_cache() {
+    let (vault_url, calls) = start_mock_vault(None).await;
+    let app = common::setup_vault_test_app(&vault_url, "http://127.0.0.1:1");
+
+    // Three requests with the same token: one vault round-trip, two cache hits
+    for _ in 0..3 {
+        let (s, _) = status(&app, get("/v1/models", Some(AGENT_TOKEN))).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    {
+        let guard = calls.lock().unwrap();
+        assert_eq!(guard.len(), 1, "only the first request reaches the vault");
+    }
+
+    // A different token is a cache miss and must reach the vault
+    let (s, body) = status(&app, get("/v1/models", Some("vtk_nope"))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "vault_401");
+    assert_eq!(calls.lock().unwrap().len(), 2, "failures are never cached");
 }
 
 #[tokio::test]
