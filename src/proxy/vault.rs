@@ -107,6 +107,54 @@ impl VaultError {
 
 /// Client for the arbstr vault internal API.
 ///
+/// How long a successful verify_agent result is trusted.
+///
+/// Every /v1/models and /v1/cost request otherwise costs a vault
+/// round-trip. Only successful verifications are cached — failures always
+/// hit the vault — and the money path (chat reserve) is never cached. A
+/// revoked agent token therefore stays valid on the metadata routes for
+/// at most this long.
+const AGENT_VERIFY_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Cache of successful verify_agent results (see [`AGENT_VERIFY_CACHE_TTL`]).
+struct AgentVerifyCache {
+    ttl: Duration,
+    inner: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl AgentVerifyCache {
+    fn new() -> Self {
+        Self::with_ttl(AGENT_VERIFY_CACHE_TTL)
+    }
+
+    fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Whether this token was successfully verified within the TTL.
+    fn is_verified(&self, token: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(token)
+            .is_some_and(|verified_at| verified_at.elapsed() < self.ttl)
+    }
+
+    /// Record a successful verification.
+    fn record_success(&self, token: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        // Prune on every insert so no token string outlives its TTL in the
+        // map (an expired bearer must not linger once it no longer verifies).
+        // The map is therefore bounded by the distinct tokens successfully
+        // verified within the last TTL window.
+        inner.retain(|_, verified_at| verified_at.elapsed() < self.ttl);
+        inner.insert(token.to_string(), std::time::Instant::now());
+    }
+}
+
 /// Handles reserve/settle/release calls with retry logic.
 /// Pending settlement writes go through direct sqlx (not DbWriter)
 /// to avoid double-silent-failure.
@@ -122,6 +170,8 @@ pub struct VaultClient {
     pub pending_threshold: u32,
     /// Set to true when pending settlements exceed threshold.
     pub backpressure: Arc<AtomicBool>,
+    /// Successful verify_agent results, shared across clones.
+    verify_cache: Arc<AgentVerifyCache>,
 }
 
 impl VaultClient {
@@ -134,6 +184,7 @@ impl VaultClient {
             default_reserve_tokens: config.default_reserve_tokens,
             pending_threshold: config.pending_threshold,
             backpressure: Arc::new(AtomicBool::new(false)),
+            verify_cache: Arc::new(AgentVerifyCache::new()),
         }
     }
 
@@ -243,7 +294,14 @@ impl VaultClient {
     ///
     /// Used for endpoints that cost nothing (/v1/models, /v1/cost). Single
     /// attempt: the client can simply retry a failed listing or estimate.
+    /// Successful verifications are cached for [`AGENT_VERIFY_CACHE_TTL`] —
+    /// the metadata routes call this on every request, and a revoked token
+    /// stays valid on them for at most that long. Only successes are cached.
     pub async fn verify_agent(&self, agent_token: &str) -> Result<(), VaultError> {
+        if self.verify_cache.is_verified(agent_token) {
+            return Ok(());
+        }
+
         let url = format!("{}/internal/agents/verify", self.base_url);
 
         let response = self
@@ -264,7 +322,10 @@ impl VaultClient {
 
         let status = response.status().as_u16();
         match status {
-            200..=299 => Ok(()),
+            200..=299 => {
+                self.verify_cache.record_success(agent_token);
+                Ok(())
+            }
             401 => {
                 // Same split as reserve: only invalid_agent_token is the client's fault
                 let body = response.text().await.unwrap_or_default();
@@ -833,6 +894,44 @@ mod tests {
         let resp: SettleResponse =
             serde_json::from_str(r#"{"settled":true,"refunded_msats":10}"#).unwrap();
         assert_eq!(resp.actual_msats, None);
+    }
+
+    #[test]
+    fn test_agent_verify_cache_ttl() {
+        // Generous margins so a loaded CI runner cannot flake the test:
+        // the hit assert would need a >500ms stall between adjacent
+        // statements to fail.
+        let cache = AgentVerifyCache::with_ttl(Duration::from_millis(500));
+
+        // Miss before any success
+        assert!(!cache.is_verified("vtk_a"));
+
+        // Hit after success
+        cache.record_success("vtk_a");
+        assert!(cache.is_verified("vtk_a"));
+        assert!(!cache.is_verified("vtk_b"), "other tokens are unaffected");
+
+        // Expired after the TTL
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!cache.is_verified("vtk_a"));
+    }
+
+    #[test]
+    fn test_agent_verify_cache_prunes_expired_on_insert() {
+        // Expired entries must not linger in the map once their TTL passes:
+        // a later insert prunes them, so no bearer string outlives its TTL.
+        let cache = AgentVerifyCache::with_ttl(Duration::from_millis(50));
+        cache.record_success("vtk_old");
+        std::thread::sleep(Duration::from_millis(80));
+
+        cache.record_success("vtk_new");
+
+        let inner = cache.inner.lock().unwrap();
+        assert!(
+            !inner.contains_key("vtk_old"),
+            "expired entry pruned on insert"
+        );
+        assert!(inner.contains_key("vtk_new"));
     }
 
     #[test]
