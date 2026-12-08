@@ -787,149 +787,243 @@ pub async fn chat_completions(
     }
 }
 
-/// Streaming path: single attempt on the cheapest available candidate.
+/// Streaming path: retry with fallback, but only before the first byte.
+///
+/// A streaming request can only be retried before anything reaches the
+/// client: once SSE data has been forwarded, a replay would duplicate or
+/// corrupt the stream. `send_to_provider` returns Ok only after the
+/// provider's 200 headers arrive, so every error it returns — connect
+/// failures, TLS errors, 5xx responses — happened before a single byte was
+/// forwarded and is safe to retry, with the same budget as the non-streaming
+/// path. Failures after that point (mid-stream hangs, dropped connections)
+/// stay with the stream idle timeout and settle-at-observed-usage.
 async fn handle_streaming_path(
     state: AppState,
     ctx: RequestContext,
     request: ChatCompletionRequest,
     resolved: ResolvedCandidates,
 ) -> Result<Response, Error> {
-    let provider = &resolved.candidates[0];
-
-    tracing::info!(
-        provider = %provider.name,
-        url = %provider.url,
-        output_rate = %provider.output_rate,
-        "Selected provider (streaming)"
-    );
+    let candidate_infos: Vec<CandidateInfo> = resolved
+        .candidates
+        .iter()
+        .map(|c| CandidateInfo {
+            name: c.name.clone(),
+        })
+        .collect();
 
     let probe_guard: Option<ProbeGuard<'_>> = resolved
         .probe_provider
         .as_ref()
         .map(|name| ProbeGuard::new(&state.circuit_breakers, name.clone()));
 
-    let result = send_to_provider(
-        &state,
-        &request,
-        provider,
-        &ctx.correlation_id,
-        true,
-        ctx.reservation_id.clone(),
-        ctx.reserve_msats,
-        resolved.complexity_score,
-        Some(resolved.tier.to_string()),
+    let attempts: Arc<Mutex<Vec<AttemptRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let deadline = Instant::now() + RETRY_TIMEOUT;
+
+    let timeout_result = timeout_at(
+        deadline,
+        retry_with_fallback(&candidate_infos, attempts.clone(), |info| {
+            let provider = resolved.candidates.iter().find(|c| c.name == info.name);
+            let provider = match provider {
+                Some(p) => p,
+                None => {
+                    let name = info.name.clone();
+                    return futures::future::Either::Left(async move {
+                        Err(RequestError {
+                            error: Box::new(Error::Internal(
+                                "candidate info did not match any provider".into(),
+                            )),
+                            provider_name: Some(name),
+                            status_code: 500,
+                            message: "Internal routing error".into(),
+                        })
+                    });
+                }
+            };
+            futures::future::Either::Right(send_to_provider(
+                &state,
+                &request,
+                provider,
+                &ctx.correlation_id,
+                true,
+                ctx.reservation_id.clone(),
+                ctx.reserve_msats,
+                resolved.complexity_score,
+                Some(resolved.tier.to_string()),
+            ))
+        }),
     )
     .await;
 
-    // Record circuit breaker outcome
-    match &result {
-        Ok(outcome) => {
-            state
-                .circuit_breakers
-                .record_success(&outcome.provider_name);
-            if let Some(guard) = probe_guard {
-                if outcome.provider_name == resolved.probe_provider.as_deref().unwrap_or("") {
-                    guard.success();
-                } else {
-                    guard.failure("not_reached", "different provider succeeded");
-                }
-            }
-        }
-        Err(outcome_err) => {
-            if is_circuit_failure(outcome_err.status_code) {
-                state.circuit_breakers.record_failure(
-                    outcome_err.provider_name.as_deref().unwrap_or("unknown"),
-                    "5xx",
-                    &format!("HTTP {}", outcome_err.status_code),
-                );
-            }
-            if let Some(guard) = probe_guard {
-                if is_circuit_failure(outcome_err.status_code) {
-                    guard.failure("5xx", &format!("HTTP {}", outcome_err.status_code));
-                } else {
-                    guard.failure("non_5xx", &format!("HTTP {}", outcome_err.status_code));
-                }
-            }
+    let latency_ms = ctx.start.elapsed().as_millis() as i64;
+
+    let recorded_attempts = attempts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let retries_header = format_retries_header(&recorded_attempts);
+
+    // Record circuit breaker outcomes for failed attempts
+    for attempt in &recorded_attempts {
+        if is_circuit_failure(attempt.status_code) {
+            state.circuit_breakers.record_failure(
+                &attempt.provider_name,
+                "5xx",
+                &format!("HTTP {}", attempt.status_code),
+            );
         }
     }
 
-    let latency_ms = ctx.start.elapsed().as_millis() as i64;
-
-    match result {
-        Ok(outcome) => {
-            tracing::info!(
-                complexity_score = ?resolved.complexity_score,
-                tier = %resolved.tier,
-                provider = %outcome.provider_name,
-                "Request routed"
-            );
-            log_success_to_db(
-                &state,
-                &ctx,
-                latency_ms,
-                &outcome,
-                resolved.complexity_score,
-                Some(resolved.tier.to_string()),
-            );
-            let mut response = outcome.response;
-            attach_arbstr_headers(
-                &mut response,
-                &ctx.correlation_id,
-                latency_ms,
-                Some(&outcome.provider_name),
-                outcome.cost_sats,
-                true,
-            );
-            // Complexity headers (known at header-send time for streaming)
-            if let Some(score) = resolved.complexity_score {
-                let score_str = format!("{:.3}", score);
-                if let Ok(val) = HeaderValue::from_str(&score_str) {
-                    response
-                        .headers_mut()
-                        .insert(HeaderName::from_static(ARBSTR_COMPLEXITY_SCORE_HEADER), val);
+    // Resolve ProbeGuard before consuming timeout_result
+    if let Some(guard) = probe_guard {
+        let probe_name = resolved.probe_provider.as_deref().unwrap_or("");
+        match &timeout_result {
+            Ok(retry_outcome) => match &retry_outcome.result {
+                Ok(outcome) if outcome.provider_name == probe_name => {
+                    guard.success();
                 }
+                Ok(outcome) => {
+                    state
+                        .circuit_breakers
+                        .record_success(&outcome.provider_name);
+                    guard.failure("not_reached", "different provider succeeded");
+                }
+                Err(_) => {
+                    guard.failure("5xx", "all providers failed");
+                }
+            },
+            Err(_) => {
+                guard.failure("timeout", "retry chain timed out");
             }
-            let tier_str = resolved.tier.to_string();
-            if let Ok(val) = HeaderValue::from_str(&tier_str) {
-                response
-                    .headers_mut()
-                    .insert(HeaderName::from_static(ARBSTR_TIER_HEADER), val);
-            }
-            Ok(response)
         }
-        Err(outcome_err) => {
+    } else if let Ok(retry_outcome) = &timeout_result {
+        if let Ok(outcome) = &retry_outcome.result {
+            state
+                .circuit_breakers
+                .record_success(&outcome.provider_name);
+        }
+    }
+
+    match timeout_result {
+        Err(_elapsed) => {
+            tracing::error!(
+                latency_ms = latency_ms,
+                attempts = recorded_attempts.len(),
+                "Streaming retry+fallback timed out after 30 seconds"
+            );
+
+            let last_provider = recorded_attempts.last().map(|a| a.provider_name.clone());
             log_error_to_db(
                 &state,
                 &ctx,
                 latency_ms,
-                outcome_err.provider_name.clone(),
-                outcome_err.status_code,
-                outcome_err.message.clone(),
+                last_provider,
+                504,
+                "Request timed out after 30 seconds (retry budget exhausted)".to_string(),
                 resolved.complexity_score,
                 Some(resolved.tier.to_string()),
             );
 
-            // Vault: release on streaming send failure
+            // Vault: release on timeout
             if let (Some(vault), Some(rid)) = (&state.vault, &ctx.reservation_id) {
                 spawn_vault_release(
                     vault.clone(),
                     rid.clone(),
-                    format!("streaming_send_error_{}", outcome_err.status_code),
+                    "timeout".to_string(),
                     state.db.clone(),
                 );
             }
 
-            let mut error_response = (*outcome_err.error).into_response();
+            let timeout_error = Error::Provider(
+                "Request timed out after 30 seconds (retry budget exhausted)".to_string(),
+            );
+            let mut error_response = timeout_error.into_response();
+            *error_response.status_mut() = StatusCode::GATEWAY_TIMEOUT;
             attach_arbstr_headers(
                 &mut error_response,
                 &ctx.correlation_id,
                 latency_ms,
-                outcome_err.provider_name.as_deref(),
+                None,
                 None,
                 true,
             );
+            attach_retries_header(&mut error_response, &retries_header);
             Ok(error_response)
         }
+        Ok(retry_outcome) => match retry_outcome.result {
+            Ok(outcome) => {
+                tracing::info!(
+                    complexity_score = ?resolved.complexity_score,
+                    tier = %resolved.tier,
+                    provider = %outcome.provider_name,
+                    "Request routed"
+                );
+                log_success_to_db(
+                    &state,
+                    &ctx,
+                    latency_ms,
+                    &outcome,
+                    resolved.complexity_score,
+                    Some(resolved.tier.to_string()),
+                );
+                let mut response = outcome.response;
+                attach_arbstr_headers(
+                    &mut response,
+                    &ctx.correlation_id,
+                    latency_ms,
+                    Some(&outcome.provider_name),
+                    outcome.cost_sats,
+                    true,
+                );
+                // Complexity headers (known at header-send time for streaming)
+                if let Some(score) = resolved.complexity_score {
+                    let score_str = format!("{:.3}", score);
+                    if let Ok(val) = HeaderValue::from_str(&score_str) {
+                        response
+                            .headers_mut()
+                            .insert(HeaderName::from_static(ARBSTR_COMPLEXITY_SCORE_HEADER), val);
+                    }
+                }
+                let tier_str = resolved.tier.to_string();
+                if let Ok(val) = HeaderValue::from_str(&tier_str) {
+                    response
+                        .headers_mut()
+                        .insert(HeaderName::from_static(ARBSTR_TIER_HEADER), val);
+                }
+                attach_retries_header(&mut response, &retries_header);
+                Ok(response)
+            }
+            Err(outcome_err) => {
+                log_error_to_db(
+                    &state,
+                    &ctx,
+                    latency_ms,
+                    outcome_err.provider_name.clone(),
+                    outcome_err.status_code,
+                    outcome_err.message.clone(),
+                    resolved.complexity_score,
+                    Some(resolved.tier.to_string()),
+                );
+
+                // Vault: release on streaming send failure
+                if let (Some(vault), Some(rid)) = (&state.vault, &ctx.reservation_id) {
+                    spawn_vault_release(
+                        vault.clone(),
+                        rid.clone(),
+                        format!("streaming_send_error_{}", outcome_err.status_code),
+                        state.db.clone(),
+                    );
+                }
+
+                let mut error_response = (*outcome_err.error).into_response();
+                attach_arbstr_headers(
+                    &mut error_response,
+                    &ctx.correlation_id,
+                    latency_ms,
+                    outcome_err.provider_name.as_deref(),
+                    None,
+                    true,
+                );
+                attach_retries_header(&mut error_response, &retries_header);
+                Ok(error_response)
+            }
+        },
     }
 }
 
