@@ -793,6 +793,158 @@ async fn test_vault_release_on_provider_failure() {
     );
 }
 
+/// Start a mock provider that rejects the first `failures` calls with 500
+/// and then streams a completion. Simulates a flaky primary whose circuit
+/// would trip, with a healthy fallback behind it on the same URL.
+async fn start_mock_provider_500_then_stream(failures: usize) -> String {
+    let body = concat!(
+        "data: {\"id\":\"m1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+        "data: {\"id\":\"m1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi!\"}}]}\n\n",
+        "data: {\"id\":\"m1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":17,\"prompt_tokens\":13,\"total_tokens\":30}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let counter = counter.clone();
+            async move {
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < failures {
+                    return axum::response::Response::builder()
+                        .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(axum::body::Body::from("mock provider failure"))
+                        .unwrap();
+                }
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{}", addr)
+}
+
+#[tokio::test]
+async fn test_vault_streaming_retry_then_settle_once() {
+    let (vault_url, vault_log) = start_mock_vault(None).await;
+    // cheap-local fails 3 times (its whole retry budget), then the
+    // frontier fallback streams. Same URL, two tiers.
+    let provider_url = start_mock_provider_500_then_stream(3).await;
+    let app = common::setup_vault_test_app(&vault_url, &provider_url);
+
+    let request = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer agent-token-abc")
+        // Include the frontier tier so the fallback is a candidate
+        .header("x-arbstr-complexity", "high")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "model": "gpt-4o",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hello world test message"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+
+    let retries = response
+        .headers()
+        .get("x-arbstr-retries")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        retries, "3/cheap-local",
+        "three failed attempts on the primary, then the fallback"
+    );
+
+    // The stream task settles after the response completes
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let vault_calls = vault_log.lock().unwrap();
+    let settle_count = vault_calls
+        .iter()
+        .filter(|(op, _, _)| op == "settle")
+        .count();
+    assert_eq!(
+        settle_count, 1,
+        "a retried stream must settle exactly once — not per attempt"
+    );
+    assert_eq!(
+        vault_calls
+            .iter()
+            .filter(|(op, _, _)| op == "release")
+            .count(),
+        0,
+        "no release once the fallback stream succeeded"
+    );
+}
+
+#[tokio::test]
+async fn test_vault_streaming_release_once_after_all_retry_attempts() {
+    let (vault_url, vault_log) = start_mock_vault(None).await;
+    // Provider returns 500 for all requests, so every streaming attempt fails
+    let (provider_url, _provider_log) = start_mock_provider(true).await;
+    let app = common::setup_vault_test_app(&vault_url, &provider_url);
+
+    let request = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer agent-token-abc")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "model": "gpt-4o",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hello world test message"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    let (status, _) = common::parse_body(response).await;
+    assert!(
+        status.is_server_error() || status.as_u16() == 502,
+        "should return error when all streaming attempts fail, got {}",
+        status
+    );
+
+    // Wait for the spawned release task (the retry chain takes ~3s of backoff)
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let vault_calls = vault_log.lock().unwrap();
+    let release_count = vault_calls
+        .iter()
+        .filter(|(op, _, _)| op == "release")
+        .count();
+    assert_eq!(
+        release_count, 1,
+        "release must fire exactly once after all attempts fail — not per attempt"
+    );
+    assert!(
+        !vault_calls.iter().any(|(op, _, _)| op == "settle"),
+        "vault settle must not be called when every attempt fails"
+    );
+    let release_reason = vault_calls
+        .iter()
+        .find(|(op, _, _)| op == "release")
+        .and_then(|(_, body, _)| body["reason"].as_str())
+        .unwrap_or_default();
+    assert_eq!(
+        release_reason, "streaming_send_error_500",
+        "release reason must name the final streaming error"
+    );
+}
+
 // ============================================================================
 // Test h: Free proxy mode (no vault, no auth required)
 // ============================================================================
