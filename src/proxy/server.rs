@@ -263,10 +263,13 @@ pub fn create_router(state: AppState) -> Router {
     let mut client_routes = Router::new()
         .route("/v1/models", get(handlers::list_models))
         .route("/v1/cost", post(handlers::cost_estimate));
-    // Analytics over every agent's traffic: the operator's token.
+    // Analytics over every agent's traffic, and the provider/rate list: the
+    // operator's token. /providers exposes upstream URLs and rates, so it
+    // belongs with the operator routes, not with the always-open /health.
     let mut operator_routes = Router::new()
         .route("/v1/stats", get(handlers::stats))
-        .route("/v1/requests", get(handlers::logs));
+        .route("/v1/requests", get(handlers::logs))
+        .route("/providers", get(handlers::list_providers));
 
     if has_vault {
         client_routes = client_routes.layer(middleware::from_fn_with_state(
@@ -277,7 +280,7 @@ pub fn create_router(state: AppState) -> Router {
             Some(token) => operator_routes.layer(require(token)),
             None => {
                 tracing::warn!(
-                    "[server] operator_token is not set: /v1/stats and /v1/requests will refuse all requests"
+                    "[server] operator_token is not set: /v1/stats, /v1/requests and /providers will refuse all requests"
                 );
                 operator_routes.layer(middleware::from_fn(operator_token_required))
             }
@@ -296,9 +299,9 @@ pub fn create_router(state: AppState) -> Router {
     let mut app = chat_routes
         .merge(client_routes)
         .merge(operator_routes)
-        // Always open: liveness and the public provider/rate list
+        // Always open: liveness only. /providers moved to the operator
+        // routes above — it exposes upstream URLs and rates.
         .route("/health", get(handlers::health))
-        .route("/providers", get(handlers::list_providers))
         // State and middleware
         .with_state(state);
 

@@ -645,9 +645,8 @@ impl Config {
         // who can reach the port route through YOUR provider API keys.
         // Without [vault] and without auth_token there is nothing checking
         // callers, so refuse to start; bind loopback or set a token. (The
-        // always-open /providers route is a separate, known exposure — a
-        // token does not close it — but the key-routing leak alone is
-        // reason enough to fail closed here.)
+        // always-open /health route stays open by design — liveness only;
+        // /providers is operator-gated.)
         if self.vault.is_none()
             && self.server.auth_token.is_none()
             && !is_loopback_listen(&self.server.listen)
