@@ -28,3 +28,6 @@ Thumbs.db
 # Logs
 *.log
 logs/
+
+# Personal scratchpad (agent checkpoint)
+CHECKPOINT.md
