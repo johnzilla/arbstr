@@ -72,9 +72,9 @@ fn non_streaming_request_has_no_stream_options() {
     );
 }
 
-/// Client-provided stream_options are preserved (merge, not overwrite).
+/// An explicit client `include_usage: false` is overridden to `true`.
 #[test]
-fn client_stream_options_preserved_on_merge() {
+fn client_include_usage_false_is_overridden() {
     let mut request = ChatCompletionRequest {
         model: "gpt-4o".to_string(),
         messages: vec![Message {
@@ -99,9 +99,10 @@ fn client_stream_options_preserved_on_merge() {
 
     ensure_stream_options(&mut request);
 
-    // Client explicitly set include_usage to false -- merge preserves it
+    // Without upstream usage the request settles at the full reservation
+    // (overcharging the agent), so an explicit false is overridden.
     let opts = request.stream_options.as_ref().unwrap();
-    assert_eq!(opts.include_usage, Some(false));
+    assert_eq!(opts.include_usage, Some(true));
 }
 
 /// Round-trip JSON deserialization preserves stream_options.

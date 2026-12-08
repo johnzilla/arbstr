@@ -245,14 +245,15 @@ impl MessageContent {
 
 /// Ensure stream_options includes `include_usage: true` for streaming requests.
 ///
-/// Merges with any existing client-provided stream_options rather than overwriting.
-/// Only adds `include_usage: true` if the field is not already set.
+/// Always sets `include_usage: true`, overriding an explicit client `false`:
+/// without upstream usage the request settles at the full vault reservation
+/// instead of actual cost, quietly overcharging the agent. The cost is one
+/// extra SSE data event (the usage chunk) that clients setting `false` did
+/// not ask for — a normal data event that OpenAI-compatible clients ignore.
 pub fn ensure_stream_options(request: &mut ChatCompletionRequest) {
     match &mut request.stream_options {
         Some(opts) => {
-            if opts.include_usage.is_none() {
-                opts.include_usage = Some(true);
-            }
+            opts.include_usage = Some(true);
         }
         None => {
             request.stream_options = Some(StreamOptions {
@@ -370,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_stream_options_preserves_existing_false() {
+    fn ensure_stream_options_overrides_existing_false() {
         let mut req = minimal_request();
         req.stream_options = Some(StreamOptions {
             include_usage: Some(false),
@@ -378,9 +379,10 @@ mod tests {
 
         ensure_stream_options(&mut req);
 
-        // Should NOT override -- merge strategy only sets when is_none
+        // An explicit false would settle the request at the full reservation
+        // instead of actual cost, so it is overridden.
         let opts = req.stream_options.as_ref().unwrap();
-        assert_eq!(opts.include_usage, Some(false));
+        assert_eq!(opts.include_usage, Some(true));
     }
 
     #[test]

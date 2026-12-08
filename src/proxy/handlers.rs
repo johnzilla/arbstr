@@ -1208,7 +1208,9 @@ async fn send_to_provider(
     // Build upstream URL
     let upstream_url = format!("{}/chat/completions", provider.url.trim_end_matches('/'));
 
-    // Inject stream_options for streaming requests (at send time, per user decision)
+    // Inject stream_options for streaming requests (at send time; include_usage
+    // is forced to true even if the client set it false — without upstream usage
+    // the request would settle at the full reservation instead of actual cost)
     let request_body = if is_streaming {
         let mut modified = request.clone();
         crate::proxy::types::ensure_stream_options(&mut modified);
