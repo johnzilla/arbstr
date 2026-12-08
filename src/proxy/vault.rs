@@ -435,7 +435,8 @@ pub struct PendingSettlement {
     pub metadata: String,
 }
 
-/// Maximum number of replay attempts before a pending settlement is evicted.
+/// Maximum number of replay attempts before a pending settlement is
+/// moved to the `evicted_settlements` dead-letter table.
 const MAX_SETTLEMENT_ATTEMPTS: i64 = 10;
 
 // ── Pending settlement persistence (direct sqlx, not DbWriter) ──
@@ -515,6 +516,53 @@ async fn increment_attempts(pool: &sqlx::SqlitePool, id: i64) -> Result<(), sqlx
     Ok(())
 }
 
+/// Move a pending settlement to the `evicted_settlements` dead-letter table.
+///
+/// The operator has already paid the provider for the tokens a dead-lettered
+/// settlement describes, so the record must survive: it is the only trace of
+/// what the vault still owes reconciliation (and the only input to a manual
+/// replay). The insert runs before the delete in one transaction — if it
+/// fails, the pending row stays and the next pass retries the move; a
+/// financial record is never lost to a failed bookkeeping write.
+async fn move_pending_to_evicted(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+    settlement: &PendingSettlement,
+    attempts: i64,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    // Preserve the original created_at for the audit trail.
+    let (created_at,): (String,) =
+        sqlx::query_as("SELECT created_at FROM pending_settlements WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    sqlx::query(
+        "INSERT INTO evicted_settlements
+         (type, reservation_id, amount_msats, metadata, created_at, attempts, evicted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&settlement.settlement_type)
+    .bind(&settlement.reservation_id)
+    .bind(settlement.amount_msats.map(|v| v as i64))
+    .bind(&settlement.metadata)
+    .bind(&created_at)
+    .bind(attempts)
+    .bind(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM pending_settlements WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Replay a single pending settlement against vault.
 async fn replay_one(vault: &VaultClient, settlement: &PendingSettlement) -> Result<(), VaultError> {
     match settlement.settlement_type.as_str() {
@@ -590,8 +638,8 @@ async fn cancel_wait(cancel: &tokio::sync::watch::Receiver<bool>) {
 /// Run one reconciliation pass.
 ///
 /// Returns `(replayed, failed, evicted)` counts for observability and testing.
-/// Settlements with `attempts >= MAX_SETTLEMENT_ATTEMPTS` are evicted (deleted)
-/// without replay, logged at error level.
+/// Settlements with `attempts >= MAX_SETTLEMENT_ATTEMPTS` are moved to the
+/// `evicted_settlements` dead-letter table (not deleted), logged at error level.
 pub async fn reconcile_once(vault: &VaultClient, pool: &sqlx::SqlitePool) -> (u32, u32, u32) {
     // Update backpressure flag
     match count_pending(pool).await {
@@ -638,16 +686,22 @@ pub async fn reconcile_once(vault: &VaultClient, pool: &sqlx::SqlitePool) -> (u3
     let mut evicted = 0u32;
 
     for (id, settlement, attempts) in &pending {
-        // Evict stale settlements that have exceeded max retry attempts
+        // Dead-letter stale settlements that have exceeded max retry attempts:
+        // the record survives in evicted_settlements for audit and manual
+        // replay instead of being deleted.
         if *attempts >= MAX_SETTLEMENT_ATTEMPTS {
             tracing::error!(
                 reservation_id = %settlement.reservation_id,
                 settlement_type = %settlement.settlement_type,
                 attempts = attempts,
-                "Evicting stale pending settlement after max attempts"
+                "Dead-lettering stale pending settlement after max attempts"
             );
-            if let Err(e) = delete_pending(pool, *id).await {
-                tracing::error!(id = id, error = %e, "Failed to delete evicted settlement");
+            if let Err(e) = move_pending_to_evicted(pool, *id, settlement, *attempts).await {
+                tracing::error!(
+                    id = id,
+                    error = %e,
+                    "Failed to dead-letter stale settlement; keeping it pending for the next pass"
+                );
             } else {
                 evicted += 1;
             }
